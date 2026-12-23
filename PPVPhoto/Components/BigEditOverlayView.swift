@@ -230,7 +230,7 @@ struct BigEditOverlayView: View {
         }
         .font(.system(size: 15, weight: .heavy))
         .foregroundColor(Color(hex: 0x052E16))
-        .frame(maxWidth: fullWidth ? .infinity : nil, minWidth: fullWidth ? nil : 52, minHeight: fullWidth ? 42 : 44)
+        .frame(minWidth: fullWidth ? nil : 52, maxWidth: fullWidth ? .infinity : nil, minHeight: fullWidth ? 42 : 44)
         .padding(.horizontal, fullWidth ? 0 : 10)
         .background(Color(hex: 0x22C55E))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
