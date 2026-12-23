@@ -171,11 +171,9 @@ final class AppViewModel: ObservableObject {
         guard let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
         let targetMask: UIInterfaceOrientationMask = isLandscape ? .portrait : .landscapeRight
         let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: targetMask)
-        windowScene.requestGeometryUpdate(prefs) { [weak self] error in
-            if error != nil {
-                Task { @MainActor [weak self] in
-                    self?.showToast("Hãy xoay điện thoại theo chiều mong muốn", durationSeconds: 2.5)
-                }
+        windowScene.requestGeometryUpdate(prefs) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.showToast("Hãy xoay điện thoại theo chiều mong muốn", durationSeconds: 2.5)
             }
         }
     }

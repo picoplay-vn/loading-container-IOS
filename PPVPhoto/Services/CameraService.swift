@@ -22,7 +22,7 @@ enum CameraStatus: Equatable {
     }
 }
 
-final class CameraService: NSObject, ObservableObject {
+final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
     let session = AVCaptureSession()
 
     @Published var status: CameraStatus = .loading
