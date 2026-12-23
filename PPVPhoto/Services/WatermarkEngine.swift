@@ -160,8 +160,10 @@ enum WatermarkEngine {
         let w = size.width
         let h = size.height
         let layout = fields.photoLayout
+        let isLandscape = w > h
+        let scaleFactor: CGFloat = isLandscape ? 0.6 : 1.0
 
-        let fontSize = max(9.0, round(w * 0.026))
+        let fontSize = max(9.0, round(w * 0.026 * scaleFactor))
         let lineHeight = fontSize * 1.3
         let font = UIFont.systemFont(ofSize: fontSize, weight: .heavy)
 
@@ -315,7 +317,9 @@ enum WatermarkEngine {
 
     static func drawLogo(in cgCtx: CGContext, size: CGSize, logo: UIImage?) {
         guard let logo, logo.size.width > 0, logo.size.height > 0 else { return }
-        let logoW = size.width * 0.22
+        let isLandscape = size.width > size.height
+        let scaleFactor: CGFloat = isLandscape ? 0.6 : 1.0
+        let logoW = size.width * 0.22 * scaleFactor
         let logoH = logoW * (logo.size.height / logo.size.width)
         let marginX = size.width * 0.03
         let marginY = size.height * 0.025
