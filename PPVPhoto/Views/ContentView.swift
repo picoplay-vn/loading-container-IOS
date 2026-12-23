@@ -45,15 +45,6 @@ struct ContentView: View {
                     .zIndex(20)
                 }
 
-                // Shutter flash
-                if viewModel.flashOn {
-                    Color.white
-                        .ignoresSafeArea()
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
-                        .zIndex(30)
-                }
-
                 // Toast
                 if viewModel.toastVisible {
                     VStack {
@@ -233,6 +224,31 @@ struct ContentView: View {
                                         Capsule().stroke(Color.white.opacity(0.22), lineWidth: 1)
                                     )
                                     .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                viewModel.toggleFlash()
+                            } label: {
+                                let flashOn = viewModel.cameraService.isFlashEnabled
+                                Image(systemName: flashOn ? "bolt.fill" : "bolt.slash.fill")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(flashOn ? Color(hex: 0xFACC15) : .white)
+                                    .frame(width: isLandscape ? 32 : 34, height: isLandscape ? 32 : 34)
+                                    .background(
+                                        flashOn
+                                            ? Color(hex: 0xFACC15, opacity: 0.22)
+                                            : Color(hex: 0x1C1C1E, opacity: 0.45)
+                                    )
+                                    .overlay(
+                                        Circle().stroke(
+                                            flashOn
+                                                ? Color(hex: 0xFACC15, opacity: 0.75)
+                                                : Color.white.opacity(0.22),
+                                            lineWidth: 1
+                                        )
+                                    )
+                                    .clipShape(Circle())
                             }
                             .buttonStyle(.plain)
 

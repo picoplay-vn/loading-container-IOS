@@ -26,7 +26,8 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
     let session = AVCaptureSession()
 
     @Published var status: CameraStatus = .loading
-    @Published var currentCameraLabel: String = ""
+    @Published var currentCameraLabel: String = "1x"
+    @Published var isFlashEnabled: Bool = false
 
     private let sessionQueue = DispatchQueue(label: "vn.picoplay.ppvphoto.camera.session")
     private let photoOutput = AVCapturePhotoOutput()
@@ -169,7 +170,11 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
                 }
 
                 let settings = AVCapturePhotoSettings()
-                settings.flashMode = .off
+                if self.isFlashEnabled && self.photoOutput.supportedFlashModes.contains(.on) {
+                    settings.flashMode = .on
+                } else {
+                    settings.flashMode = .off
+                }
                 self.photoOutput.capturePhoto(with: settings, delegate: self)
             }
         }
@@ -178,7 +183,6 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
     // MARK: - Private Setup
 
     private func discoverDevices() {
-        var found: [AVCaptureDevice] = []
         let types: [AVCaptureDevice.DeviceType] = [
             .builtInWideAngleCamera,
             .builtInUltraWideCamera
@@ -188,15 +192,7 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
             mediaType: .video,
             position: .back
         )
-        found.append(contentsOf: backDiscovery.devices)
-
-        let frontDiscovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera],
-            mediaType: .video,
-            position: .front
-        )
-        found.append(contentsOf: frontDiscovery.devices)
-        self.availableDevices = found
+        self.availableDevices = backDiscovery.devices
     }
 
     private func configureAndRun() {
@@ -267,13 +263,10 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func friendlyLabel(for device: AVCaptureDevice) -> String {
-        if device.position == .front {
-            return "Camera trước"
-        }
         if device.deviceType == .builtInUltraWideCamera {
-            return "Camera sau (0.5x)"
+            return "Camera góc rộng (0.5x)"
         }
-        return "Camera sau (1x)"
+        return "Camera 1x"
     }
 }
 

@@ -45,10 +45,9 @@ final class AppViewModel: ObservableObject {
     @Published var shareURLs: [URL] = []
     @Published var isShareSheetPresented: Bool = false
 
-    // Toast & Shutter Flash
+    // Toast
     @Published var toastMessage: String = ""
     @Published var toastVisible: Bool = false
-    @Published var flashOn: Bool = false
 
     private var toastTask: Task<Void, Never>?
     private var clockTimer: Timer?
@@ -180,13 +179,18 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - Camera Actions
 
+    func toggleFlash() {
+        cameraService.isFlashEnabled.toggle()
+        showToast(cameraService.isFlashEnabled ? "Flash: Bật ⚡" : "Flash: Tắt", durationSeconds: 1.2)
+    }
+
     func switchCamera() {
         cameraService.switchCamera { [weak self] label in
             guard let self else { return }
             if let label {
                 self.showToast(label)
             } else {
-                self.showToast("Thiết bị chỉ có 1 camera")
+                self.showToast("Thiết bị không có camera góc rộng")
             }
         }
     }
@@ -199,16 +203,6 @@ final class AppViewModel: ObservableObject {
 
         let impact = UIImpactFeedbackGenerator(style: .medium)
         impact.impactOccurred()
-
-        withAnimation(.easeOut(duration: 0.08)) {
-            flashOn = true
-        }
-        Task {
-            try? await Task.sleep(nanoseconds: 160_000_000)
-            withAnimation(.easeOut(duration: 0.14)) {
-                flashOn = false
-            }
-        }
 
         let currentFields = fields
         let currentTime = WatermarkEngine.currentTimeString()
@@ -235,7 +229,11 @@ final class AppViewModel: ObservableObject {
             }
 
             galleryStore.addPhoto(jpegData: result.jpegData)
-            showToast("Đã lưu ảnh ✓", durationSeconds: 1.3)
+            let savedToAlbum = await galleryStore.saveToPhotosLibrary(jpegDataList: [result.jpegData])
+            showToast(
+                savedToAlbum ? "Đã lưu ảnh vào Album ✓" : "Đã lưu ảnh ✓",
+                durationSeconds: 1.3
+            )
         }
     }
 
