@@ -253,6 +253,18 @@ struct ContentView: View {
                         .padding(.trailing, fitW * 0.24)
                         Spacer()
                     }
+
+                    // Vertical subtle brightness (exposure) slider on the right edge
+                    HStack {
+                        Spacer()
+                        ExposureSliderView(
+                            exposureBias: Binding(
+                                get: { viewModel.cameraService.exposureBias },
+                                set: { viewModel.cameraService.exposureBias = $0 }
+                            )
+                        )
+                        .padding(.trailing, 8)
+                    }
                 }
                 .frame(width: fitW, height: fitH)
                 .background(Color.black)

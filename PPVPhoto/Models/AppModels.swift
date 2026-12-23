@@ -2,7 +2,7 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-enum PhotoOrientation: Equatable {
+enum PhotoOrientation: String, Codable, Equatable {
     case portrait
     case landscapeLeft   // Đỉnh máy quay sang trái (xoay ngược chiều kim đồng hồ)
     case landscapeRight  // Đỉnh máy quay sang phải (xoay cùng chiều kim đồng hồ)

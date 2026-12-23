@@ -9,6 +9,7 @@ final class AppViewModel: ObservableObject {
     static let maxPresets = 5
     private static let fieldsKey = "ppv_fields_v2"
     private static let presetsKey = "ppv_presets_v1"
+    private static let orientationKey = "ppv_photo_orientation_v1"
 
     let cameraService = CameraService()
     let galleryStore = GalleryStore()
@@ -21,8 +22,9 @@ final class AppViewModel: ObservableObject {
     }
 
     @Published var timeString: String = WatermarkEngine.currentTimeString()
-    @Published var photoOrientation: PhotoOrientation = .portrait {
+    @Published var photoOrientation: PhotoOrientation {
         didSet {
+            UserDefaults.standard.set(photoOrientation.rawValue, forKey: Self.orientationKey)
             cameraService.updateOrientation(photoOrientation.avCaptureOrientation)
         }
     }
@@ -59,6 +61,10 @@ final class AppViewModel: ObservableObject {
     init() {
         self.fields = Self.loadFields()
         self.presets = Self.loadPresets()
+        let savedOrient = UserDefaults.standard.string(forKey: Self.orientationKey)
+            .flatMap(PhotoOrientation.init(rawValue:)) ?? .portrait
+        self.photoOrientation = savedOrient
+        cameraService.updateOrientation(savedOrient.avCaptureOrientation)
         cameraService.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }

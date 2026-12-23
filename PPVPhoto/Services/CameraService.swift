@@ -25,9 +25,21 @@ enum CameraStatus: Equatable {
 final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
     let session = AVCaptureSession()
 
+    private static let flashKey = "ppv_flash_enabled_v1"
+    private static let exposureKey = "ppv_exposure_bias_v1"
+    private static let lensKey = "ppv_camera_lens_v1"
+
     @Published var status: CameraStatus = .loading
-    @Published var currentCameraLabel: String = "1x"
-    @Published var isFlashEnabled: Bool = false
+    @Published var currentCameraLabel: String = "Camera 1x"
+    @Published var isFlashEnabled: Bool {
+        didSet { UserDefaults.standard.set(isFlashEnabled, forKey: Self.flashKey) }
+    }
+    @Published var exposureBias: Float {
+        didSet {
+            UserDefaults.standard.set(exposureBias, forKey: Self.exposureKey)
+            applyExposureBias(exposureBias)
+        }
+    }
 
     private let sessionQueue = DispatchQueue(label: "vn.picoplay.ppvphoto.camera.session")
     private let photoOutput = AVCapturePhotoOutput()
@@ -38,6 +50,13 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
 
     private var photoContinuation: CheckedContinuation<UIImage?, Never>?
     private var isConfigured = false
+
+    override init() {
+        self.isFlashEnabled = UserDefaults.standard.bool(forKey: Self.flashKey)
+        let savedExposure = UserDefaults.standard.object(forKey: Self.exposureKey) as? Float ?? 0.0
+        self.exposureBias = min(max(savedExposure, -2.0), 2.0)
+        super.init()
+    }
 
     func start() {
         let auth = AVCaptureDevice.authorizationStatus(for: .video)
@@ -107,6 +126,7 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
                     self.currentInput = newInput
                     self.currentDeviceIndex = nextIndex
                     self.configureContinuousModes(for: nextDevice)
+                    self.savePreferredLens(for: nextDevice)
                 } else if let existing = self.currentInput, self.session.canAddInput(existing) {
                     self.session.addInput(existing)
                 }
@@ -123,6 +143,20 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
                 }
             } catch {
                 DispatchQueue.main.async { completion(nil) }
+            }
+        }
+    }
+
+    func applyExposureBias(_ bias: Float) {
+        sessionQueue.async { [weak self] in
+            guard let device = self?.currentInput?.device else { return }
+            let clamped = min(max(bias, device.minExposureTargetBias), device.maxExposureTargetBias)
+            do {
+                try device.lockForConfiguration()
+                device.setExposureTargetBias(clamped, completionHandler: nil)
+                device.unlockForConfiguration()
+            } catch {
+                // Ignore lock failure
             }
         }
     }
@@ -200,10 +234,12 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
             guard let self else { return }
             if !self.isConfigured {
                 self.discoverDevices()
-                guard let initialDevice = self.availableDevices.first else {
+                let preferredIdx = self.preferredInitialDeviceIndex()
+                guard self.availableDevices.indices.contains(preferredIdx) else {
                     DispatchQueue.main.async { self.status = .unavailable }
                     return
                 }
+                let initialDevice = self.availableDevices[preferredIdx]
 
                 do {
                     let input = try AVCaptureDeviceInput(device: initialDevice)
@@ -213,7 +249,7 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
                     if self.session.canAddInput(input) {
                         self.session.addInput(input)
                         self.currentInput = input
-                        self.currentDeviceIndex = 0
+                        self.currentDeviceIndex = preferredIdx
                         self.configureContinuousModes(for: initialDevice)
                     }
 
@@ -256,10 +292,26 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
             if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
                 device.whiteBalanceMode = .continuousAutoWhiteBalance
             }
+            let clampedBias = min(max(exposureBias, device.minExposureTargetBias), device.maxExposureTargetBias)
+            device.setExposureTargetBias(clampedBias, completionHandler: nil)
             device.unlockForConfiguration()
         } catch {
             // Keep defaults
         }
+    }
+
+    private func preferredInitialDeviceIndex() -> Int {
+        let saved = UserDefaults.standard.string(forKey: Self.lensKey)
+        if saved == "ultraWide",
+           let idx = availableDevices.firstIndex(where: { $0.deviceType == .builtInUltraWideCamera }) {
+            return idx
+        }
+        return 0
+    }
+
+    private func savePreferredLens(for device: AVCaptureDevice) {
+        let value = device.deviceType == .builtInUltraWideCamera ? "ultraWide" : "wide"
+        UserDefaults.standard.set(value, forKey: Self.lensKey)
     }
 
     private func friendlyLabel(for device: AVCaptureDevice) -> String {
