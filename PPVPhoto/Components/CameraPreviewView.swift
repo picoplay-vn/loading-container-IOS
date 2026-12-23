@@ -27,7 +27,7 @@ struct CameraPreviewView: UIViewRepresentable {
         }
     }
 
-    final class PreviewContainerView: UIView {
+    final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
         var onTapFocus: ((CGPoint) -> Void)?
 
         override class var layerClass: AnyClass {
@@ -41,11 +41,21 @@ struct CameraPreviewView: UIViewRepresentable {
         override init(frame: CGRect) {
             super.init(frame: frame)
             let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+            tap.cancelsTouchesInView = false
+            tap.delegate = self
             addGestureRecognizer(tap)
         }
 
         required init?(coder: NSCoder) {
             fatalError("init(coder:) has not been implemented")
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            let point = touch.location(in: self)
+            // Tránh vùng thanh kéo độ sáng bên cạnh phải (64pt) và hàng nút phía trên (54pt)
+            if point.x > bounds.width - 64 { return false }
+            if point.y < 54 { return false }
+            return true
         }
 
         @objc private func handleTap(_ gesture: UITapGestureRecognizer) {

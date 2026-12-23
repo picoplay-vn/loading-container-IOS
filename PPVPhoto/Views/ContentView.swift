@@ -158,6 +158,7 @@ struct ContentView: View {
                         timeString: viewModel.timeString,
                         photoOrientation: viewModel.photoOrientation
                     )
+                    .equatable()
 
                     // Camera status (loading / denied)
                     if let statusMsg = viewModel.cameraService.status.message {
@@ -253,26 +254,24 @@ struct ContentView: View {
                         .padding(.trailing, fitW * 0.24)
                         Spacer()
                     }
-
-                    // Vertical subtle brightness (exposure) slider on the right edge
-                    HStack {
-                        Spacer()
-                        ExposureSliderView(
-                            exposureBias: Binding(
-                                get: { viewModel.cameraService.exposureBias },
-                                set: { viewModel.cameraService.exposureBias = $0 }
-                            )
-                        )
-                        .padding(.trailing, 6)
-                    }
-                    .zIndex(10)
                 }
                 .frame(width: fitW, height: fitH)
                 .background(Color.black)
                 .clipped()
+                .overlay(alignment: .trailing) {
+                    ExposureSliderView(
+                        initialBias: viewModel.cameraService.exposureBias,
+                        onBiasChanged: { bias, persist in
+                            viewModel.cameraService.setExposureBias(bias, persist: persist)
+                        }
+                    )
+                    .frame(width: 44, height: 186)
+                    .padding(.trailing, 8)
+                }
                 .overlay(
                     Rectangle()
                         .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                        .allowsHitTesting(false)
                 )
                 .shadow(color: .black.opacity(0.55), radius: 22, x: 0, y: 12)
             }

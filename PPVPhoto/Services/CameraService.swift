@@ -34,12 +34,7 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
     @Published var isFlashEnabled: Bool {
         didSet { UserDefaults.standard.set(isFlashEnabled, forKey: Self.flashKey) }
     }
-    @Published var exposureBias: Float {
-        didSet {
-            UserDefaults.standard.set(exposureBias, forKey: Self.exposureKey)
-            applyExposureBias(exposureBias)
-        }
-    }
+    private(set) var exposureBias: Float
 
     private let sessionQueue = DispatchQueue(label: "vn.picoplay.ppvphoto.camera.session")
     private let photoOutput = AVCapturePhotoOutput()
@@ -54,7 +49,7 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
     override init() {
         self.isFlashEnabled = UserDefaults.standard.bool(forKey: Self.flashKey)
         let savedExposure = UserDefaults.standard.object(forKey: Self.exposureKey) as? Float ?? 0.0
-        self.exposureBias = min(max(savedExposure, -2.0), 2.0)
+        self.exposureBias = min(max(savedExposure, -2.5), 2.5)
         super.init()
     }
 
@@ -147,12 +142,26 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    func setExposureBias(_ bias: Float, persist: Bool) {
+        let clampedInput = min(max(bias, -2.5), 2.5)
+        let changed = abs(clampedInput - exposureBias) >= 0.02
+        exposureBias = clampedInput
+        if persist {
+            UserDefaults.standard.set(clampedInput, forKey: Self.exposureKey)
+        }
+        guard changed || persist else { return }
+        applyExposureBias(clampedInput)
+    }
+
     func applyExposureBias(_ bias: Float) {
         sessionQueue.async { [weak self] in
             guard let device = self?.currentInput?.device else { return }
             let clamped = min(max(bias, device.minExposureTargetBias), device.maxExposureTargetBias)
             do {
                 try device.lockForConfiguration()
+                if device.isExposureModeSupported(.continuousAutoExposure) && device.exposureMode != .continuousAutoExposure {
+                    device.exposureMode = .continuousAutoExposure
+                }
                 device.setExposureTargetBias(clamped, completionHandler: nil)
                 device.unlockForConfiguration()
             } catch {
