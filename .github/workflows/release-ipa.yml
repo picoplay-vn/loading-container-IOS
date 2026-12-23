@@ -1,0 +1,99 @@
+name: Build & Release iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (optional, defaults to v1.0.<run_number>)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Build PPVPhoto IPA
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned Release .app (iphoneos)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project cam-ios-ppv.xcodeproj \
+            -scheme PPVPhoto \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package .ipa
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/PPVPhoto.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: $APP_PATH not found!"
+            exit 1
+          fi
+          rm -rf Payload PPVPhoto-iOS.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r -y PPVPhoto-iOS.ipa Payload
+          ls -lh PPVPhoto-iOS.ipa
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PPVPhoto-iOS-ipa
+          path: PPVPhoto-iOS.ipa
+          retention-days: 30
+
+      - name: Determine Release Tag
+        id: tag
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          elif [ -n "${{ github.event.inputs.release_tag }}" ]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+          else
+            TAG="v1.0.${{ github.run_number }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release with IPA
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: "PPV Photo iOS ${{ steps.tag.outputs.tag }}"
+          body: |
+            ## PPV Photo (cam-ios-ppv) — Native Swift iOS Build
+
+            - **File:** `PPVPhoto-iOS.ipa` (unsigned, ready for TrollStore / AltStore / Sideloadly / ESign)
+            - **Minimum iOS:** iOS 16.0+
+            - **Features:** Native AVFoundation 60fps camera, Item & Loading modes, 2-column CoreGraphics watermark + offline PicoPlay logo, 5 Presets, 3-day local gallery, single & batch album upload, native iOS Photos save & Share Sheet.
+          files: PPVPhoto-iOS.ipa
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
