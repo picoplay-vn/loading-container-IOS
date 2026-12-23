@@ -1,5 +1,42 @@
+import AVFoundation
 import SwiftUI
 import UIKit
+
+enum PhotoOrientation: Equatable {
+    case portrait
+    case landscapeLeft   // Đỉnh máy quay sang trái (xoay ngược chiều kim đồng hồ)
+    case landscapeRight  // Đỉnh máy quay sang phải (xoay cùng chiều kim đồng hồ)
+
+    var isLandscape: Bool {
+        self != .portrait
+    }
+
+    var label: String {
+        isLandscape ? "Ngang" : "Dọc"
+    }
+
+    /// Góc xoay lớp overlay chữ + logo trên khung preview giữ nguyên hướng dọc
+    var overlayRotationDegrees: Double {
+        switch self {
+        case .portrait: return 0
+        case .landscapeLeft: return 90
+        case .landscapeRight: return -90
+        }
+    }
+
+    /// Hướng ảnh xuất ra của AVCapturePhotoOutput (ngược chiều với UIDeviceOrientation trên iOS)
+    var avCaptureOrientation: AVCaptureVideoOrientation {
+        switch self {
+        case .portrait: return .portrait
+        case .landscapeLeft: return .landscapeRight
+        case .landscapeRight: return .landscapeLeft
+        }
+    }
+
+    var targetAspect: CGFloat {
+        isLandscape ? (3.0 / 2.0) : (2.0 / 3.0)
+    }
+}
 
 enum AppMode: String, Codable, CaseIterable, Identifiable {
     case item

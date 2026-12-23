@@ -1,16 +1,22 @@
 import SwiftUI
 
 /// Lớp phủ chữ 2 cột + Logo công ty vẽ bằng đúng WatermarkEngine (100% WYSIWYG với ảnh xuất ra).
+/// Khi xoay ngang, khung preview vẫn giữ nguyên tỉ lệ dọc 2:3 và chỉ xoay lớp chữ + logo.
 struct LiveWatermarkOverlayView: View {
     let fields: OverlayFields
     let timeString: String
+    let photoOrientation: PhotoOrientation
 
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         GeometryReader { geo in
+            let renderSize = photoOrientation.isLandscape
+                ? CGSize(width: geo.size.height, height: geo.size.width)
+                : geo.size
+
             if let overlayImg = WatermarkEngine.renderTransparentOverlay(
-                size: geo.size,
+                size: renderSize,
                 scale: displayScale,
                 fields: fields,
                 timeString: timeString
@@ -18,7 +24,10 @@ struct LiveWatermarkOverlayView: View {
                 Image(uiImage: overlayImg)
                     .resizable()
                     .interpolation(.high)
-                    .frame(width: geo.size.width, height: geo.size.height)
+                    .frame(width: renderSize.width, height: renderSize.height)
+                    .rotationEffect(.degrees(photoOrientation.overlayRotationDegrees))
+                    .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                    .animation(.easeInOut(duration: 0.22), value: photoOrientation)
                     .allowsHitTesting(false)
             }
         }

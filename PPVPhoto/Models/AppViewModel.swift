@@ -21,8 +21,11 @@ final class AppViewModel: ObservableObject {
     }
 
     @Published var timeString: String = WatermarkEngine.currentTimeString()
-    @Published var isLandscape: Bool = false
-    @Published var videoOrientation: AVCaptureVideoOrientation = .portrait
+    @Published var photoOrientation: PhotoOrientation = .portrait {
+        didSet {
+            cameraService.updateOrientation(photoOrientation.avCaptureOrientation)
+        }
+    }
 
     // Big Edit overlay
     @Published var activeField: FieldKey? = nil
@@ -65,10 +68,14 @@ final class AppViewModel: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         startClockTimer()
+        startOrientationMonitoring()
     }
 
     deinit {
         clockTimer?.invalidate()
+        Task { @MainActor in
+            UIDevice.current.endGeneratingDeviceOrientationNotifications()
+        }
     }
 
     // MARK: - Clock
@@ -141,39 +148,36 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Orientation
+    // MARK: - Orientation (chỉ xoay chữ + logo + hướng ảnh, giữ UI cố định dọc)
 
-    func syncOrientation(size: CGSize) {
-        let land = size.width > size.height
-        if isLandscape != land {
-            isLandscape = land
-        }
-        let uiOrient = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.interfaceOrientation
-        let avOrient: AVCaptureVideoOrientation
-        switch uiOrient {
+    private func startOrientationMonitoring() {
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.handleDeviceOrientationChange()
+            }
+            .store(in: &cancellables)
+    }
+
+    private func handleDeviceOrientationChange() {
+        switch UIDevice.current.orientation {
+        case .portrait:
+            photoOrientation = .portrait
         case .landscapeLeft:
-            avOrient = .landscapeLeft
+            photoOrientation = .landscapeLeft
         case .landscapeRight:
-            avOrient = .landscapeRight
-        case .portraitUpsideDown:
-            avOrient = .portraitUpsideDown
+            photoOrientation = .landscapeRight
         default:
-            avOrient = land ? .landscapeRight : .portrait
-        }
-        if videoOrientation != avOrient {
-            videoOrientation = avOrient
-            cameraService.updateOrientation(avOrient)
+            break
         }
     }
 
     func toggleOrientation() {
-        guard let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
-        let targetMask: UIInterfaceOrientationMask = isLandscape ? .portrait : .landscapeRight
-        let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: targetMask)
-        windowScene.requestGeometryUpdate(prefs) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.showToast("Hãy xoay điện thoại theo chiều mong muốn", durationSeconds: 2.5)
-            }
+        if photoOrientation.isLandscape {
+            photoOrientation = .portrait
+        } else {
+            photoOrientation = .landscapeLeft
         }
     }
 
@@ -206,7 +210,7 @@ final class AppViewModel: ObservableObject {
 
         let currentFields = fields
         let currentTime = WatermarkEngine.currentTimeString()
-        let targetAspect: CGFloat = isLandscape ? (3.0 / 2.0) : (2.0 / 3.0)
+        let targetAspect = photoOrientation.targetAspect
 
         Task {
             guard let rawImage = await cameraService.capturePhoto() else {

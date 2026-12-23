@@ -7,112 +7,92 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        GeometryReader { geo in
-            let isLand = geo.size.width > geo.size.height
+        ZStack {
+            backgroundGradient
+                .ignoresSafeArea()
 
-            ZStack {
-                backgroundGradient
-                    .ignoresSafeArea()
-
-                Group {
-                    if isLand {
-                        HStack(spacing: 0) {
-                            cameraArea(isLandscape: true)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            controlPanel(isLandscape: true)
-                                .frame(width: min(max(geo.size.width * 0.36, 260), 340))
-                                .frame(maxHeight: .infinity)
-                        }
-                    } else {
-                        VStack(spacing: 0) {
-                            cameraArea(isLandscape: false)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            controlPanel(isLandscape: false)
-                                .frame(maxWidth: .infinity)
-                        }
-                    }
-                }
-
-                // Big Edit floating overlay (avoid keyboard covering panel)
-                if let activeField = viewModel.activeField {
-                    BigEditOverlayView(
-                        activeField: activeField,
-                        fields: $viewModel.fields,
-                        onCancel: { viewModel.cancelBigEdit() },
-                        onConfirm: { viewModel.confirmBigEdit() }
-                    )
-                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
-                    .zIndex(20)
-                }
-
-                // Toast
-                if viewModel.toastVisible {
-                    VStack {
-                        Spacer()
-                        Text(viewModel.toastMessage)
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                            .background(
-                                Capsule()
-                                    .fill(Color(hex: 0x18181B, opacity: 0.85))
-                            )
-                            .overlay(
-                                Capsule()
-                                    .stroke(Color.white.opacity(0.18), lineWidth: 1)
-                            )
-                            .shadow(color: .black.opacity(0.4), radius: 14, x: 0, y: 6)
-                            .padding(.bottom, isLand ? 24 : 180)
-                    }
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                    .zIndex(40)
-                }
-
-                // Modals
-                if let preview = viewModel.pendingPreview {
-                    PreviewModalView(
-                        preview: preview,
-                        onShootAgain: { viewModel.pendingPreview = nil },
-                        onSave: { viewModel.savePendingPreview() },
-                        onShare: { viewModel.sharePendingPreview() }
-                    )
-                    .zIndex(50)
-                }
-
-                if viewModel.galleryOpen {
-                    GalleryModalView(
-                        viewModel: viewModel,
-                        galleryStore: viewModel.galleryStore
-                    )
-                    .zIndex(55)
-                }
-
-                if !viewModel.uploadBatch.isEmpty {
-                    UploadReviewModalView(viewModel: viewModel)
-                        .zIndex(60)
-                }
-
-                if viewModel.presetModalOpen {
-                    PresetModalView(
-                        presets: viewModel.presets,
-                        currentFields: viewModel.fields,
-                        onClose: { viewModel.presetModalOpen = false },
-                        onSave: { name in viewModel.savePreset(name: name) },
-                        onLoad: { preset in viewModel.loadPreset(preset) },
-                        onDelete: { id in viewModel.deletePreset(id: id) }
-                    )
-                    .zIndex(65)
-                }
+            VStack(spacing: 0) {
+                cameraArea
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                controlPanel
+                    .frame(maxWidth: .infinity)
             }
-            .onAppear {
-                viewModel.syncOrientation(size: geo.size)
-                viewModel.cameraService.start()
+
+            // Big Edit floating overlay (avoid keyboard covering panel)
+            if let activeField = viewModel.activeField {
+                BigEditOverlayView(
+                    activeField: activeField,
+                    fields: $viewModel.fields,
+                    onCancel: { viewModel.cancelBigEdit() },
+                    onConfirm: { viewModel.confirmBigEdit() }
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                .zIndex(20)
             }
-            .onChange(of: geo.size) { newSize in
-                viewModel.syncOrientation(size: newSize)
+
+            // Toast
+            if viewModel.toastVisible {
+                VStack {
+                    Spacer()
+                    Text(viewModel.toastMessage)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(
+                            Capsule()
+                                .fill(Color(hex: 0x18181B, opacity: 0.85))
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.4), radius: 14, x: 0, y: 6)
+                        .padding(.bottom, 180)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+                .zIndex(40)
             }
+
+            // Modals
+            if let preview = viewModel.pendingPreview {
+                PreviewModalView(
+                    preview: preview,
+                    onShootAgain: { viewModel.pendingPreview = nil },
+                    onSave: { viewModel.savePendingPreview() },
+                    onShare: { viewModel.sharePendingPreview() }
+                )
+                .zIndex(50)
+            }
+
+            if viewModel.galleryOpen {
+                GalleryModalView(
+                    viewModel: viewModel,
+                    galleryStore: viewModel.galleryStore
+                )
+                .zIndex(55)
+            }
+
+            if !viewModel.uploadBatch.isEmpty {
+                UploadReviewModalView(viewModel: viewModel)
+                    .zIndex(60)
+            }
+
+            if viewModel.presetModalOpen {
+                PresetModalView(
+                    presets: viewModel.presets,
+                    currentFields: viewModel.fields,
+                    onClose: { viewModel.presetModalOpen = false },
+                    onSave: { name in viewModel.savePreset(name: name) },
+                    onLoad: { preset in viewModel.loadPreset(preset) },
+                    onDelete: { id in viewModel.deletePreset(id: id) }
+                )
+                .zIndex(65)
+            }
+        }
+        .onAppear {
+            viewModel.cameraService.start()
         }
         .onChange(of: pickerItems) { newItems in
             guard !newItems.isEmpty else { return }
@@ -154,13 +134,13 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Camera Area
+    // MARK: - Camera Area (cố định tỉ lệ 2:3 hướng dọc)
 
-    private func cameraArea(isLandscape: Bool) -> some View {
-        let aspect: CGFloat = isLandscape ? (3.0 / 2.0) : (2.0 / 3.0)
+    private var cameraArea: some View {
+        let aspect: CGFloat = 2.0 / 3.0
 
         return GeometryReader { areaGeo in
-            let maxW = max(1, areaGeo.size.width - (isLandscape ? 16 : 20))
+            let maxW = max(1, areaGeo.size.width - 20)
             let maxH = max(1, areaGeo.size.height - 10)
             let fitW = min(maxW, maxH * aspect)
             let fitH = fitW / aspect
@@ -169,13 +149,14 @@ struct ContentView: View {
                 ZStack {
                     CameraPreviewView(
                         session: viewModel.cameraService.session,
-                        orientation: viewModel.videoOrientation,
+                        orientation: .portrait,
                         onTapFocus: { pt in viewModel.cameraService.focus(at: pt) }
                     )
 
                     LiveWatermarkOverlayView(
                         fields: viewModel.fields,
-                        timeString: viewModel.timeString
+                        timeString: viewModel.timeString,
+                        photoOrientation: viewModel.photoOrientation
                     )
 
                     // Camera status (loading / denied)
@@ -214,11 +195,11 @@ struct ContentView: View {
                             Button {
                                 viewModel.toggleOrientation()
                             } label: {
-                                Text(isLandscape ? "Ngang" : "Dọc")
+                                Text(viewModel.photoOrientation.label)
                                     .font(.system(size: 12, weight: .bold))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 12)
-                                    .frame(height: isLandscape ? 32 : 34)
+                                    .frame(height: 34)
                                     .background(Color(hex: 0x1C1C1E, opacity: 0.45))
                                     .overlay(
                                         Capsule().stroke(Color.white.opacity(0.22), lineWidth: 1)
@@ -234,7 +215,7 @@ struct ContentView: View {
                                 Image(systemName: flashOn ? "bolt.fill" : "bolt.slash.fill")
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundColor(flashOn ? Color(hex: 0xFACC15) : .white)
-                                    .frame(width: isLandscape ? 32 : 34, height: isLandscape ? 32 : 34)
+                                    .frame(width: 34, height: 34)
                                     .background(
                                         flashOn
                                             ? Color(hex: 0xFACC15, opacity: 0.22)
@@ -258,7 +239,7 @@ struct ContentView: View {
                                 Image(systemName: "arrow.triangle.2.circlepath.camera")
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundColor(.white)
-                                    .frame(width: isLandscape ? 32 : 34, height: isLandscape ? 32 : 34)
+                                    .frame(width: 34, height: 34)
                                     .background(Color(hex: 0x1C1C1E, opacity: 0.45))
                                     .overlay(
                                         Circle().stroke(Color.white.opacity(0.22), lineWidth: 1)
@@ -286,28 +267,27 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Control Panel
+    // MARK: - Control Panel (luôn cố định hướng dọc)
 
-    private func controlPanel(isLandscape: Bool) -> some View {
-        VStack(spacing: isLandscape ? 10 : 12) {
+    private var controlPanel: some View {
+        VStack(spacing: 12) {
             presetBar
-            fieldGrid(isLandscape: isLandscape)
-            captureRow(isLandscape: isLandscape)
+            fieldGrid
+            captureRow
         }
         .padding(.horizontal, 14)
         .padding(.top, 10)
-        .padding(.bottom, isLandscape ? 12 : 10)
+        .padding(.bottom, 10)
         .background(
             Rectangle()
                 .fill(Color(hex: 0x1E1E22, opacity: 0.42))
                 .overlay(
                     Rectangle()
-                        .frame(height: isLandscape ? nil : 1)
-                        .frame(width: isLandscape ? 1 : nil)
+                        .frame(height: 1)
                         .foregroundColor(Color.white.opacity(0.14)),
-                    alignment: isLandscape ? .leading : .top
+                    alignment: .top
                 )
-                .ignoresSafeArea(edges: isLandscape ? [.trailing, .vertical] : .bottom)
+                .ignoresSafeArea(edges: .bottom)
         )
     }
 
@@ -365,7 +345,7 @@ struct ContentView: View {
         }
     }
 
-    private func fieldGrid(isLandscape: Bool) -> some View {
+    private var fieldGrid: some View {
         let modeFields = viewModel.fields.mode.fields
         let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 2)
 
@@ -380,7 +360,7 @@ struct ContentView: View {
                     } label: {
                         HStack {
                             Text(hasVal ? val : key.placeholder)
-                                .font(.system(size: isLandscape ? 13 : 14, weight: hasVal ? .bold : .semibold))
+                                .font(.system(size: 14, weight: hasVal ? .bold : .semibold))
                                 .foregroundColor(hasVal ? .white : .white.opacity(0.86))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
@@ -388,7 +368,7 @@ struct ContentView: View {
                         }
                         .padding(.horizontal, 12)
                         .frame(maxWidth: .infinity)
-                        .frame(height: isLandscape ? 42 : 46)
+                        .frame(height: 46)
                         .background(
                             LinearGradient(
                                 colors: key.buttonGradientColors.map { $0.opacity(0.88) },
@@ -423,10 +403,10 @@ struct ContentView: View {
         }
     }
 
-    private func captureRow(isLandscape: Bool) -> some View {
+    private var captureRow: some View {
         HStack(alignment: .center, spacing: 10) {
             // Left: Upload + Gallery
-            HStack(spacing: isLandscape ? 10 : 14) {
+            HStack(spacing: 14) {
                 PhotosPicker(
                     selection: $pickerItems,
                     maxSelectionCount: GalleryStore.maxItems,
