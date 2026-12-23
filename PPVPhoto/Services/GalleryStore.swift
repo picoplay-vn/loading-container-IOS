@@ -153,18 +153,58 @@ final class GalleryStore: ObservableObject {
         return n
     }
 
-    // MARK: - Save to iOS Photos Library & Share URLs
+    // MARK: - Save to iOS Photos Library ("PPV-Photo" album) & Share URLs
+
+    static let photosAlbumName = "PPV-Photo"
+
+    private func fetchOrCreateAlbum(named title: String) async -> PHAssetCollection? {
+        let fetchOptions = PHFetchOptions()
+        fetchOptions.predicate = NSPredicate(format: "title = %@", title)
+        if let existing = PHAssetCollection.fetchAssetCollections(
+            with: .album,
+            subtype: .any,
+            options: fetchOptions
+        ).firstObject {
+            return existing
+        }
+
+        var createdLocalId: String?
+        let created: Bool = await withCheckedContinuation { continuation in
+            PHPhotoLibrary.shared().performChanges({
+                let request = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: title)
+                createdLocalId = request.placeholderForCreatedAssetCollection.localIdentifier
+            }) { success, _ in
+                continuation.resume(returning: success)
+            }
+        }
+
+        guard created, let localId = createdLocalId else { return nil }
+        return PHAssetCollection.fetchAssetCollections(
+            withLocalIdentifiers: [localId],
+            options: nil
+        ).firstObject
+    }
 
     func saveToPhotosLibrary(jpegDataList: [Data]) async -> Bool {
         guard !jpegDataList.isEmpty else { return false }
-        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         guard status == .authorized || status == .limited else { return false }
+
+        let album = await fetchOrCreateAlbum(named: Self.photosAlbumName)
 
         return await withCheckedContinuation { continuation in
             PHPhotoLibrary.shared().performChanges({
+                var placeholders: [PHObjectPlaceholder] = []
                 for data in jpegDataList {
                     let req = PHAssetCreationRequest.forAsset()
                     req.addResource(with: .photo, data: data, options: nil)
+                    if let placeholder = req.placeholderForCreatedAsset {
+                        placeholders.append(placeholder)
+                    }
+                }
+                if let album, !placeholders.isEmpty,
+                   let albumChangeReq = PHAssetCollectionChangeRequest(for: album) {
+                    albumChangeReq.addAssets(placeholders as NSArray)
                 }
             }) { success, _ in
                 continuation.resume(returning: success)

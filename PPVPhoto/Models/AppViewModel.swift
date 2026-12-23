@@ -231,7 +231,7 @@ final class AppViewModel: ObservableObject {
             galleryStore.addPhoto(jpegData: result.jpegData)
             let savedToAlbum = await galleryStore.saveToPhotosLibrary(jpegDataList: [result.jpegData])
             showToast(
-                savedToAlbum ? "Đã lưu ảnh vào Album ✓" : "Đã lưu ảnh ✓",
+                savedToAlbum ? "Đã lưu vào album PPV-Photo ✓" : "Đã lưu ảnh ✓",
                 durationSeconds: 1.3
             )
         }
