@@ -263,8 +263,9 @@ struct ContentView: View {
                                 set: { viewModel.cameraService.exposureBias = $0 }
                             )
                         )
-                        .padding(.trailing, 8)
+                        .padding(.trailing, 6)
                     }
+                    .zIndex(10)
                 }
                 .frame(width: fitW, height: fitH)
                 .background(Color.black)
