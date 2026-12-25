@@ -2,9 +2,9 @@ import SwiftUI
 import UIKit
 
 enum EditorTool: String, CaseIterable, Identifiable {
+    case freehand
     case ellipse
     case rectangle
-    case freehand
     case text
 
     var id: String { rawValue }
@@ -103,7 +103,7 @@ struct PhotoEditorModalView: View {
     @State private var isLoadingImage: Bool = true
     @State private var isSaving: Bool = false
 
-    @State private var selectedTool: EditorTool = .ellipse
+    @State private var selectedTool: EditorTool = .freehand
     @State private var selectedColorHex: UInt32 = 0xEF4444
     @State private var selectedSize: EditorStrokeSize = .medium
 

@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import CoreMotion
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -58,6 +59,13 @@ final class AppViewModel: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var clockTimer: Timer?
     private var cancellables: Set<AnyCancellable> = []
+    private let motionManager = CMMotionManager()
+    private let motionQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "vn.picoplay.ppvphoto.motion"
+        q.maxConcurrentOperationCount = 1
+        return q
+    }()
 
     init() {
         self.fields = Self.loadFields()
@@ -80,9 +88,7 @@ final class AppViewModel: ObservableObject {
 
     deinit {
         clockTimer?.invalidate()
-        Task { @MainActor in
-            UIDevice.current.endGeneratingDeviceOrientationNotifications()
-        }
+        motionManager.stopAccelerometerUpdates()
     }
 
     // MARK: - Clock
@@ -155,36 +161,42 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Orientation (chỉ xoay chữ + logo + hướng ảnh, giữ UI cố định dọc)
+    // MARK: - Orientation (dùng CoreMotion để tự xoay ảnh kể cả khi iOS bật Khoá xoay)
 
-    private func startOrientationMonitoring() {
-        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
-        NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.handleDeviceOrientationChange()
+    func startOrientationMonitoring() {
+        guard motionManager.isAccelerometerAvailable, !motionManager.isAccelerometerActive else { return }
+        motionManager.accelerometerUpdateInterval = 0.15
+        motionManager.startAccelerometerUpdates(to: motionQueue) { [weak self] data, _ in
+            guard let data else { return }
+            let ax = data.acceleration.x
+            let ay = data.acceleration.y
+            let az = data.acceleration.z
+
+            // Bỏ qua khi máy đặt gần như nằm ngang mặt bàn / hướng thẳng lên trời
+            guard abs(az) < 0.82 else { return }
+
+            let detected: PhotoOrientation?
+            if ax <= -0.65 && abs(ay) < 0.45 {
+                detected = .landscapeLeft
+            } else if ax >= 0.65 && abs(ay) < 0.45 {
+                detected = .landscapeRight
+            } else if ay <= -0.65 && abs(ax) < 0.45 {
+                detected = .portrait
+            } else {
+                detected = nil
             }
-            .store(in: &cancellables)
-    }
 
-    private func handleDeviceOrientationChange() {
-        switch UIDevice.current.orientation {
-        case .portrait:
-            photoOrientation = .portrait
-        case .landscapeLeft:
-            photoOrientation = .landscapeLeft
-        case .landscapeRight:
-            photoOrientation = .landscapeRight
-        default:
-            break
+            guard let next = detected else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.photoOrientation != next else { return }
+                self.photoOrientation = next
+            }
         }
     }
 
-    func toggleOrientation() {
-        if photoOrientation.isLandscape {
-            photoOrientation = .portrait
-        } else {
-            photoOrientation = .landscapeLeft
+    func stopOrientationMonitoring() {
+        if motionManager.isAccelerometerActive {
+            motionManager.stopAccelerometerUpdates()
         }
     }
 
@@ -493,6 +505,11 @@ final class AppViewModel: ObservableObject {
         isGallerySelectionMode = false
         editingPhoto = nil
         galleryOpen = false
+    }
+
+    func switchGallerySource(_ source: GallerySource) {
+        selectedIds = []
+        galleryStore.setSource(source)
     }
 
     func toggleGallerySelectionMode() {

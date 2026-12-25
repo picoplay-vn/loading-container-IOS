@@ -67,6 +67,7 @@ struct GalleryModalView: View {
 
             VStack(spacing: 0) {
                 headerBar
+                sourceSwitcherBar
                 Divider().background(Color.white.opacity(0.08))
                 galleryBody
                 Divider().background(Color.white.opacity(0.08))
@@ -123,7 +124,7 @@ struct GalleryModalView: View {
                 Text(
                     viewModel.isGallerySelectionMode
                         ? "Đã chọn \(selectedCount) / \(galleryStore.items.count) ảnh"
-                        : "Album \(GalleryStore.photosAlbumName)"
+                        : (galleryStore.activeSource == .appAlbum ? "Album \(GalleryStore.photosAlbumName)" : "Tất cả ảnh trên máy")
                 )
                 .font(.system(size: 11.5))
                 .foregroundColor(.white.opacity(0.55))
@@ -179,7 +180,37 @@ struct GalleryModalView: View {
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.top, 12)
+        .padding(.bottom, 8)
+    }
+
+    private var sourceSwitcherBar: some View {
+        HStack(spacing: 4) {
+            ForEach(GallerySource.allCases) { source in
+                let active = galleryStore.activeSource == source
+                Button {
+                    viewModel.switchGallerySource(source)
+                } label: {
+                    Text(source.label)
+                        .font(.system(size: 12.5, weight: active ? .bold : .medium))
+                        .foregroundColor(active ? .white : .white.opacity(0.58))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 32)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(active ? Color.white.opacity(0.14) : Color.clear)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color.white.opacity(0.06))
+        )
+        .padding(.horizontal, 14)
+        .padding(.bottom, 10)
     }
 
     // MARK: - Body
@@ -220,7 +251,11 @@ struct GalleryModalView: View {
                     Image(systemName: "photo.on.rectangle")
                         .font(.system(size: 34))
                         .foregroundColor(.white.opacity(0.28))
-                    Text("Chưa có ảnh nào trong album \(GalleryStore.photosAlbumName)")
+                    Text(
+                        galleryStore.activeSource == .appAlbum
+                            ? "Chưa có ảnh nào trong album \(GalleryStore.photosAlbumName)"
+                            : "Chưa có ảnh nào trong thư viện"
+                    )
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundColor(.white.opacity(0.55))
                         .multilineTextAlignment(.center)

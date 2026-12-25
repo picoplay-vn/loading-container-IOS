@@ -2,14 +2,31 @@ import Foundation
 import Photos
 import UIKit
 
-/// Quản lý trực tiếp album ảnh "PPV-Photo" do app tạo trong iOS Photos Library:
-/// đọc danh sách ảnh, thumbnail cache, lưu ảnh mới, lưu đè ảnh sau khi chỉnh sửa, xoá và chia sẻ.
+enum GallerySource: String, CaseIterable, Identifiable {
+    case appAlbum
+    case allPhotos
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .appAlbum: return "PPV-Photo"
+        case .allPhotos: return "Tất cả ảnh"
+        }
+    }
+}
+
+/// Quản lý trực tiếp thư viện ảnh iOS: chuyển đổi giữa album "PPV-Photo" do app tạo và "Tất cả ảnh",
+/// thumbnail cache, lưu ảnh mới, lưu đè ảnh sau khi chỉnh sửa, xoá và chia sẻ.
 @MainActor
 final class GalleryStore: NSObject, ObservableObject {
     static let maxItems = 60
+    static let allPhotosFetchLimit = 500
     static let photosAlbumName = "PPV-Photo"
 
+    @Published private(set) var activeSource: GallerySource = .appAlbum
     @Published private(set) var items: [AlbumPhoto] = []
+    @Published private(set) var appAlbumCount: Int = 0
     @Published private(set) var latestThumbnail: UIImage? = nil
     @Published private(set) var authorizationStatus: PHAuthorizationStatus
 
@@ -44,20 +61,39 @@ final class GalleryStore: NSObject, ObservableObject {
         refreshAlbum()
     }
 
+    func setSource(_ source: GallerySource) {
+        guard activeSource != source else { return }
+        activeSource = source
+        refreshAlbum()
+    }
+
     func refreshAlbum() {
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         authorizationStatus = status
 
         guard status == .authorized || status == .limited else {
             items = []
+            appAlbumCount = 0
             latestThumbnail = nil
             return
         }
 
+        // Luôn đồng bộ ảnh mới nhất + số lượng của album PPV-Photo cho nút thumbnail ngoài camera
+        let appAlbumAssets = fetchAppAlbumAssets()
+        appAlbumCount = appAlbumAssets.count
+        updateLatestThumbnail(firstAppPhoto: appAlbumAssets.first)
+
+        switch activeSource {
+        case .appAlbum:
+            items = appAlbumAssets
+        case .allPhotos:
+            items = fetchAllPhotoAssets()
+        }
+    }
+
+    private func fetchAppAlbumAssets() -> [AlbumPhoto] {
         guard let album = fetchExistingAlbum(named: Self.photosAlbumName) else {
-            items = []
-            latestThumbnail = nil
-            return
+            return []
         }
 
         let fetchOptions = PHFetchOptions()
@@ -67,14 +103,26 @@ final class GalleryStore: NSObject, ObservableObject {
         let result = PHAsset.fetchAssets(in: album, options: fetchOptions)
         var fetched: [AlbumPhoto] = []
         fetched.reserveCapacity(result.count)
-
         result.enumerateObjects { asset, _, _ in
             let rev = self.revisionMap[asset.localIdentifier] ?? 0
             fetched.append(AlbumPhoto(asset: asset, revision: rev))
         }
+        return fetched
+    }
 
-        items = fetched
-        updateLatestThumbnail()
+    private func fetchAllPhotoAssets() -> [AlbumPhoto] {
+        let fetchOptions = PHFetchOptions()
+        fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        fetchOptions.fetchLimit = Self.allPhotosFetchLimit
+
+        let result = PHAsset.fetchAssets(with: .image, options: fetchOptions)
+        var fetched: [AlbumPhoto] = []
+        fetched.reserveCapacity(result.count)
+        result.enumerateObjects { asset, _, _ in
+            let rev = self.revisionMap[asset.localIdentifier] ?? 0
+            fetched.append(AlbumPhoto(asset: asset, revision: rev))
+        }
+        return fetched
     }
 
     private func fetchExistingAlbum(named title: String) -> PHAssetCollection? {
@@ -179,8 +227,8 @@ final class GalleryStore: NSObject, ObservableObject {
         }
     }
 
-    private func updateLatestThumbnail() {
-        guard let first = items.first else {
+    private func updateLatestThumbnail(firstAppPhoto: AlbumPhoto?) {
+        guard let first = firstAppPhoto else {
             latestThumbnail = nil
             return
         }
@@ -194,10 +242,9 @@ final class GalleryStore: NSObject, ObservableObject {
         let expectedId = first.id
         let expectedRev = first.revision
         requestThumbnail(for: first, targetSize: targetSize) { [weak self] image in
-            guard let self,
-                  self.items.first?.id == expectedId,
-                  self.items.first?.revision == expectedRev,
-                  let image else { return }
+            guard let self, let image else { return }
+            let currentFirst = self.fetchAppAlbumAssets().first
+            guard currentFirst?.id == expectedId, currentFirst?.revision == expectedRev else { return }
             self.latestThumbnail = image
         }
     }

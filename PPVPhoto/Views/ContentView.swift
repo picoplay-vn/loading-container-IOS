@@ -1,9 +1,16 @@
 import PhotosUI
 import SwiftUI
 
+private enum ActiveCameraSlider {
+    case none
+    case exposure
+    case kelvin
+}
+
 struct ContentView: View {
     @StateObject private var viewModel = AppViewModel()
     @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var activeSlider: ActiveCameraSlider = .none
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -103,8 +110,10 @@ struct ContentView: View {
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 viewModel.galleryStore.refreshAlbum()
+                viewModel.startOrientationMonitoring()
                 viewModel.cameraService.start()
             } else if phase == .background {
+                viewModel.stopOrientationMonitoring()
                 viewModel.cameraService.stop()
             }
         }
@@ -150,7 +159,9 @@ struct ContentView: View {
                     CameraPreviewView(
                         session: viewModel.cameraService.session,
                         orientation: .portrait,
-                        onTapFocus: { pt in viewModel.cameraService.focus(at: pt) }
+                        currentZoom: viewModel.cameraService.displayZoom,
+                        onTapFocus: { pt in viewModel.cameraService.focus(at: pt) },
+                        onZoomChanged: { zoom in viewModel.cameraService.setDisplayZoom(zoom) }
                     )
 
                     LiveWatermarkOverlayView(
@@ -189,32 +200,16 @@ struct ContentView: View {
                         }
                     }
 
-                    // Top controls (positioned left-of-logo so it never overlaps top-right 25%)
+                    // Top-left compact controls: [Flash] [EV] [K]
                     VStack {
-                        HStack(spacing: 8) {
-                            Spacer()
-                            Button {
-                                viewModel.toggleOrientation()
-                            } label: {
-                                Text(viewModel.photoOrientation.label)
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 12)
-                                    .frame(height: 34)
-                                    .background(Color(hex: 0x1C1C1E, opacity: 0.45))
-                                    .overlay(
-                                        Capsule().stroke(Color.white.opacity(0.22), lineWidth: 1)
-                                    )
-                                    .clipShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-
+                        HStack(spacing: 7) {
+                            // Flash button
                             Button {
                                 viewModel.toggleFlash()
                             } label: {
                                 let flashOn = viewModel.cameraService.isFlashEnabled
                                 Image(systemName: flashOn ? "bolt.fill" : "bolt.slash.fill")
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundColor(flashOn ? Color(hex: 0xFACC15) : .white)
                                     .frame(width: 34, height: 34)
                                     .background(
@@ -233,40 +228,116 @@ struct ContentView: View {
                                     .clipShape(Circle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Đèn flash")
 
+                            // EV toggle button
                             Button {
-                                viewModel.switchCamera()
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    activeSlider = (activeSlider == .exposure) ? .none : .exposure
+                                }
                             } label: {
-                                Image(systemName: "arrow.triangle.2.circlepath.camera")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundColor(.white)
-                                    .frame(width: 34, height: 34)
-                                    .background(Color(hex: 0x1C1C1E, opacity: 0.45))
-                                    .overlay(
-                                        Circle().stroke(Color.white.opacity(0.22), lineWidth: 1)
+                                let bias = viewModel.cameraService.exposureBias
+                                let isAdjusted = abs(bias) >= 0.05
+                                let isOpen = activeSlider == .exposure
+                                let evText = isAdjusted ? String(format: "EV %+.1f", bias) : "EV"
+                                Text(evText)
+                                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(isOpen || isAdjusted ? Color(hex: 0xFACC15) : .white)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 34)
+                                    .background(
+                                        isOpen || isAdjusted
+                                            ? Color(hex: 0xFACC15, opacity: 0.2)
+                                            : Color(hex: 0x1C1C1E, opacity: 0.45)
                                     )
-                                    .clipShape(Circle())
+                                    .overlay(
+                                        Capsule().stroke(
+                                            isOpen || isAdjusted
+                                                ? Color(hex: 0xFACC15, opacity: 0.75)
+                                                : Color.white.opacity(0.22),
+                                            lineWidth: 1
+                                        )
+                                    )
+                                    .clipShape(Capsule())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Chỉnh độ sáng EV")
+
+                            // Kelvin (K) white balance toggle button
+                            Button {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    activeSlider = (activeSlider == .kelvin) ? .none : .kelvin
+                                }
+                            } label: {
+                                let kelvin = viewModel.cameraService.colorTemperatureKelvin
+                                let isCustom = kelvin != nil
+                                let isOpen = activeSlider == .kelvin
+                                let kText = kelvin.map { "\(Int(round($0 / 100) * 100))K" } ?? "K"
+                                Text(kText)
+                                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(isOpen || isCustom ? Color(hex: 0xFBBF24) : .white)
+                                    .padding(.horizontal, 10)
+                                    .frame(minWidth: 34, minHeight: 34)
+                                    .background(
+                                        isOpen || isCustom
+                                            ? Color(hex: 0xFBBF24, opacity: 0.2)
+                                            : Color(hex: 0x1C1C1E, opacity: 0.45)
+                                    )
+                                    .overlay(
+                                        Capsule().stroke(
+                                            isOpen || isCustom
+                                                ? Color(hex: 0xFBBF24, opacity: 0.75)
+                                                : Color.white.opacity(0.22),
+                                            lineWidth: 1
+                                        )
+                                    )
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Chỉnh nhiệt độ màu Kelvin")
+
                             Spacer()
                         }
                         .padding(.top, 10)
-                        .padding(.trailing, fitW * 0.24)
+                        .padding(.leading, 10)
                         Spacer()
+
+                        // Curved Zoom Dial at bottom-center (above watermark lines)
+                        CurvedZoomDialView(
+                            currentZoom: viewModel.cameraService.displayZoom,
+                            minZoom: viewModel.cameraService.minDisplayZoom,
+                            maxZoom: viewModel.cameraService.maxDisplayZoom,
+                            onZoomChanged: { zoom in
+                                viewModel.cameraService.setDisplayZoom(zoom)
+                            }
+                        )
+                        .padding(.bottom, 52)
                     }
                 }
                 .frame(width: fitW, height: fitH)
                 .background(Color.black)
                 .clipped()
                 .overlay(alignment: .trailing) {
-                    ExposureSliderView(
-                        initialBias: viewModel.cameraService.exposureBias,
-                        onBiasChanged: { bias, persist in
-                            viewModel.cameraService.setExposureBias(bias, persist: persist)
-                        }
-                    )
-                    .frame(width: 44, height: 186)
-                    .padding(.trailing, 8)
+                    if activeSlider == .exposure {
+                        ExposureSliderView(
+                            initialBias: viewModel.cameraService.exposureBias,
+                            onBiasChanged: { bias, persist in
+                                viewModel.cameraService.setExposureBias(bias, persist: persist)
+                            }
+                        )
+                        .frame(width: 44, height: 178)
+                        .padding(.trailing, 8)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    } else if activeSlider == .kelvin {
+                        KelvinSliderView(
+                            currentKelvin: viewModel.cameraService.colorTemperatureKelvin,
+                            onKelvinChanged: { kelvin, persist in
+                                viewModel.cameraService.setColorTemperature(kelvin, persist: persist)
+                            }
+                        )
+                        .padding(.trailing, 8)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    }
                 }
                 .overlay(
                     Rectangle()
@@ -417,79 +488,69 @@ struct ContentView: View {
 
     private var captureRow: some View {
         HStack(alignment: .center, spacing: 10) {
-            // Left: Upload + Gallery
+            // Left: Upload (+) + Latest Photo Thumbnail (clean icons, no text captions)
             HStack(spacing: 14) {
                 PhotosPicker(
                     selection: $pickerItems,
                     maxSelectionCount: GalleryStore.maxItems,
                     matching: .images
                 ) {
-                    VStack(spacing: 4) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(width: 44, height: 44)
-                            .background(Color(hex: 0x1C1C1E, opacity: 0.45))
-                            .overlay(
-                                Circle().stroke(Color.white.opacity(0.2), lineWidth: 1)
-                            )
-                            .clipShape(Circle())
-                        Text("Tải ảnh lên")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.75))
-                            .lineLimit(1)
-                    }
+                    Image(systemName: "plus")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 46, height: 46)
+                        .background(Color(hex: 0x1C1C1E, opacity: 0.52))
+                        .overlay(
+                            Circle().stroke(Color.white.opacity(0.2), lineWidth: 1)
+                        )
+                        .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Tải ảnh lên")
 
                 Button {
                     viewModel.openGallery()
                 } label: {
-                    VStack(spacing: 4) {
-                        ZStack(alignment: .topTrailing) {
-                            Group {
-                                if let latestThumb = viewModel.galleryStore.latestThumbnail {
-                                    Image(uiImage: latestThumb)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 44, height: 44)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .stroke(Color.white.opacity(0.35), lineWidth: 1.2)
-                                        )
-                                } else {
-                                    Image(systemName: "photo")
-                                        .font(.system(size: 18, weight: .semibold))
-                                        .foregroundColor(.white.opacity(0.85))
-                                        .frame(width: 44, height: 44)
-                                        .background(Color(hex: 0x1C1C1E, opacity: 0.45))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .stroke(Color.white.opacity(0.2), lineWidth: 1)
-                                        )
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                }
-                            }
-
-                            if !viewModel.galleryStore.items.isEmpty {
-                                Text(viewModel.galleryStore.items.count > 99 ? "99+" : "\(viewModel.galleryStore.items.count)")
-                                    .font(.system(size: 10, weight: .heavy))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 5)
-                                    .frame(minWidth: 18, minHeight: 18)
-                                    .background(Color(hex: 0xEF4444))
-                                    .clipShape(Capsule())
-                                    .offset(x: 5, y: -5)
+                    ZStack(alignment: .topTrailing) {
+                        Group {
+                            if let latestThumb = viewModel.galleryStore.latestThumbnail {
+                                Image(uiImage: latestThumb)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 46, height: 46)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(Color.white.opacity(0.35), lineWidth: 1.2)
+                                    )
+                            } else {
+                                Image(systemName: "photo")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundColor(.white.opacity(0.85))
+                                    .frame(width: 46, height: 46)
+                                    .background(Color(hex: 0x1C1C1E, opacity: 0.52))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(Color.white.opacity(0.2), lineWidth: 1)
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
                         }
-                        Text("Ảnh đã chụp")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.75))
-                            .lineLimit(1)
+
+                        if viewModel.galleryStore.appAlbumCount > 0 {
+                            Text(viewModel.galleryStore.appAlbumCount > 99 ? "99+" : "\(viewModel.galleryStore.appAlbumCount)")
+                                .font(.system(size: 10, weight: .heavy))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 5)
+                                .frame(minWidth: 18, minHeight: 18)
+                                .background(Color(hex: 0xEF4444))
+                                .clipShape(Capsule())
+                                .offset(x: 5, y: -5)
+                        }
                     }
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Ảnh đã chụp")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -510,38 +571,52 @@ struct ContentView: View {
                 }
             }
             .buttonStyle(ShutterButtonStyle())
+            .accessibilityLabel("Chụp ảnh")
 
-            // Right: Mode toggle pill
-            HStack {
+            // Right: Quick Lens Switch (1x <-> 0.5x) + Mode Icon Toggle
+            HStack(spacing: 14) {
                 Spacer(minLength: 0)
+
+                Button {
+                    viewModel.switchCamera()
+                } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath.camera")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 46, height: 46)
+                        .background(Color(hex: 0x1C1C1E, opacity: 0.52))
+                        .overlay(
+                            Circle().stroke(Color.white.opacity(0.2), lineWidth: 1)
+                        )
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Đổi ống kính 1x và 0.5x")
+
                 Button {
                     viewModel.toggleMode()
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.left.arrow.right")
-                            .font(.system(size: 11, weight: .bold))
-                        Text(viewModel.fields.mode.label)
-                            .font(.system(size: 12.5, weight: .bold))
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 12)
-                    .frame(height: 38)
-                    .background(
-                        viewModel.fields.mode == .item
-                            ? Color(hex: 0xEF4444, opacity: 0.32)
-                            : Color(hex: 0x3B82F6, opacity: 0.34)
-                    )
-                    .overlay(
-                        Capsule().stroke(
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 46, height: 46)
+                        .background(
                             viewModel.fields.mode == .item
-                                ? Color(hex: 0xEF4444, opacity: 0.7)
-                                : Color(hex: 0x3B82F6, opacity: 0.7),
-                            lineWidth: 1.2
+                                ? Color(hex: 0xEF4444, opacity: 0.36)
+                                : Color(hex: 0x3B82F6, opacity: 0.38)
                         )
-                    )
-                    .clipShape(Capsule())
+                        .overlay(
+                            Circle().stroke(
+                                viewModel.fields.mode == .item
+                                    ? Color(hex: 0xEF4444, opacity: 0.78)
+                                    : Color(hex: 0x3B82F6, opacity: 0.78),
+                                lineWidth: 1.2
+                            )
+                        )
+                        .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Đổi chế độ \(viewModel.fields.mode.label)")
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
