@@ -1,5 +1,6 @@
-import UIKit
 import CoreGraphics
+import CoreImage
+import UIKit
 
 /// Bộ xử lý vẽ Watermark (chữ 2 cột có bóng mềm + logo công ty góc trên-phải)
 /// Dùng chung cho Live Overlay, Chụp ảnh từ Camera và Tải ảnh từ Album (100% WYSIWYG).
@@ -25,15 +26,24 @@ enum WatermarkEngine {
 
     // MARK: - Public Stamping APIs
 
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
     /// Đóng dấu ảnh chụp từ camera: crop chính xác theo tỉ lệ khung ngắm (2:3 dọc hoặc 3:2 ngang),
-    /// sau đó vẽ chữ 2 cột + logo và xuất JPEG 0.95.
+    /// áp dụng nhiệt độ màu Kelvin (nếu thiết bị dùng software WB), sau đó vẽ chữ 2 cột + logo và xuất JPEG 0.95.
     static func stampCameraImage(
         _ rawImage: UIImage,
         targetAspect: CGFloat,
         fields: OverlayFields,
-        timeString: String = currentTimeString()
+        timeString: String = currentTimeString(),
+        softwareKelvin: Float? = nil
     ) -> (image: UIImage, jpegData: Data)? {
-        let normalized = rawImage.normalizedUp()
+        let baseNormalized = rawImage.normalizedUp()
+        let normalized: UIImage
+        if let softwareKelvin {
+            normalized = applyColorTemperature(softwareKelvin, to: baseNormalized) ?? baseNormalized
+        } else {
+            normalized = baseNormalized
+        }
         let srcW = normalized.size.width
         let srcH = normalized.size.height
         guard srcW > 0, srcH > 0 else { return nil }
@@ -130,6 +140,22 @@ enum WatermarkEngine {
     }
 
     // MARK: - Core Drawing Primitives
+
+    private static func applyColorTemperature(_ kelvin: Float, to image: UIImage) -> UIImage? {
+        guard let cgImg = image.cgImage,
+              let filter = CIFilter(name: "CITemperatureAndTint") else {
+            return nil
+        }
+        let ciImage = CIImage(cgImage: cgImg)
+        filter.setValue(ciImage, forKey: kCIInputImageKey)
+        filter.setValue(CIVector(x: CGFloat(kelvin), y: 0), forKey: "inputNeutral")
+        filter.setValue(CIVector(x: 5500, y: 0), forKey: "inputTargetNeutral")
+        guard let output = filter.outputImage,
+              let renderedCG = ciContext.createCGImage(output, from: ciImage.extent) else {
+            return nil
+        }
+        return UIImage(cgImage: renderedCG, scale: image.scale, orientation: .up)
+    }
 
     static func computeCoverCrop(srcW: CGFloat, srcH: CGFloat, dstAspect: CGFloat) -> CGRect {
         let srcAspect = srcW / srcH

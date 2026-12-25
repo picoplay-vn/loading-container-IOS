@@ -12,10 +12,6 @@ enum PhotoOrientation: String, Codable, Equatable {
         self != .portrait
     }
 
-    var label: String {
-        isLandscape ? "Ngang" : "Dọc"
-    }
-
     /// Góc xoay lớp overlay chữ + logo trên khung preview giữ nguyên hướng dọc
     var overlayRotationDegrees: Double {
         switch self {

@@ -35,7 +35,6 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
     static let maxDisplayZoomCap: CGFloat = 8.0
 
     @Published var status: CameraStatus = .loading
-    @Published var currentCameraLabel: String = "Camera 1x"
     @Published var isFlashEnabled: Bool {
         didSet { UserDefaults.standard.set(isFlashEnabled, forKey: Self.flashKey) }
     }
@@ -43,8 +42,10 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
     @Published private(set) var displayZoom: CGFloat = 1.0
     @Published private(set) var minDisplayZoom: CGFloat = 1.0
     @Published private(set) var maxDisplayZoom: CGFloat = 5.0
-    /// `nil` = Auto White Balance; giá trị (2500...8500) = khoá nhiệt độ màu theo Kelvin.
+    /// `nil` = Auto White Balance; giá trị (2500...8500) = chỉnh nhiệt độ màu theo Kelvin.
     @Published private(set) var colorTemperatureKelvin: Float? = nil
+    /// `true` khi thiết bị dùng virtual multi-camera không hỗ trợ khoá WB gains phần cứng (dùng CoreImage an toàn).
+    @Published private(set) var usesSoftwareKelvin: Bool = false
 
     private let sessionQueue = DispatchQueue(label: "vn.picoplay.ppvphoto.camera.session")
     private let photoOutput = AVCapturePhotoOutput()
@@ -136,7 +137,6 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
                 let label = isUltra ? "Camera góc rộng (0.5x)" : "Camera 1x"
                 DispatchQueue.main.async {
                     self.displayZoom = targetDisplay
-                    self.currentCameraLabel = label
                     completion(label)
                 }
                 return
@@ -184,7 +184,6 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
                     self.minDisplayZoom = newMin
                     self.maxDisplayZoom = max(newMin, newMax)
                     self.displayZoom = newMin
-                    self.currentCameraLabel = label
                     completion(label)
                 }
             } catch {
@@ -293,17 +292,29 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
 
     private func applyColorTemperature(_ kelvin: Float?) {
         sessionQueue.async { [weak self] in
-            guard let device = self?.currentInput?.device else { return }
+            guard let self, let device = self.currentInput?.device else { return }
+            let supportsCustomGains =
+                device.isLockingWhiteBalanceWithCustomDeviceGainsSupported &&
+                device.isWhiteBalanceModeSupported(.locked) &&
+                device.maxWhiteBalanceGain > 1.01
+
+            DispatchQueue.main.async {
+                self.usesSoftwareKelvin = !supportsCustomGains
+            }
+
             do {
                 try device.lockForConfiguration()
-                if let kelvin, device.isWhiteBalanceModeSupported(.locked) {
+                if let kelvin, supportsCustomGains {
                     let tempAndTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(
                         temperature: kelvin,
                         tint: 0
                     )
                     let rawGains = device.deviceWhiteBalanceGains(for: tempAndTint)
-                    let safeGains = Self.clampWhiteBalanceGains(rawGains, for: device)
-                    device.setWhiteBalanceModeLocked(with: safeGains, completionHandler: nil)
+                    if let safeGains = Self.safeWhiteBalanceGains(rawGains, for: device) {
+                        device.setWhiteBalanceModeLocked(with: safeGains, completionHandler: nil)
+                    } else if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                        device.whiteBalanceMode = .continuousAutoWhiteBalance
+                    }
                 } else if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
                     device.whiteBalanceMode = .continuousAutoWhiteBalance
                 }
@@ -314,11 +325,15 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    private static func clampWhiteBalanceGains(
+    private static func safeWhiteBalanceGains(
         _ gains: AVCaptureDevice.WhiteBalanceGains,
         for device: AVCaptureDevice
-    ) -> AVCaptureDevice.WhiteBalanceGains {
-        let maxGain = max(1.0, device.maxWhiteBalanceGain - 0.01)
+    ) -> AVCaptureDevice.WhiteBalanceGains? {
+        guard gains.redGain.isFinite, gains.greenGain.isFinite, gains.blueGain.isFinite else {
+            return nil
+        }
+        let maxGain = device.maxWhiteBalanceGain - 0.01
+        guard maxGain >= 1.0 else { return nil }
         return AVCaptureDevice.WhiteBalanceGains(
             redGain: min(max(gains.redGain, 1.0), maxGain),
             greenGain: min(max(gains.greenGain, 1.0), maxGain),
@@ -487,12 +502,10 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
                     initialDevice.videoZoomFactor = rawStart
                     initialDevice.unlockForConfiguration()
 
-                    let initLabel = startDisp < 0.75 ? "Camera góc rộng (0.5x)" : "Camera 1x"
                     DispatchQueue.main.async {
                         self.minDisplayZoom = minDisp
                         self.maxDisplayZoom = max(minDisp, maxDisp)
                         self.displayZoom = startDisp
-                        self.currentCameraLabel = initLabel
                     }
 
                     self.isConfigured = true
@@ -524,13 +537,24 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
             let clampedBias = min(max(exposureBias, device.minExposureTargetBias), device.maxExposureTargetBias)
             device.setExposureTargetBias(clampedBias, completionHandler: nil)
 
-            if let kelvin = colorTemperatureKelvin, device.isWhiteBalanceModeSupported(.locked) {
+            let supportsCustomGains =
+                device.isLockingWhiteBalanceWithCustomDeviceGainsSupported &&
+                device.isWhiteBalanceModeSupported(.locked) &&
+                device.maxWhiteBalanceGain > 1.01
+
+            DispatchQueue.main.async {
+                self.usesSoftwareKelvin = !supportsCustomGains
+            }
+
+            if let kelvin = colorTemperatureKelvin, supportsCustomGains {
                 let tempAndTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(
                     temperature: kelvin,
                     tint: 0
                 )
                 let rawGains = device.deviceWhiteBalanceGains(for: tempAndTint)
-                device.setWhiteBalanceModeLocked(with: Self.clampWhiteBalanceGains(rawGains, for: device), completionHandler: nil)
+                if let safeGains = Self.safeWhiteBalanceGains(rawGains, for: device) {
+                    device.setWhiteBalanceModeLocked(with: safeGains, completionHandler: nil)
+                }
             } else if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
                 device.whiteBalanceMode = .continuousAutoWhiteBalance
             }

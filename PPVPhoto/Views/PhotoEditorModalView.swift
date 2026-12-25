@@ -11,51 +11,19 @@ enum EditorTool: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
+        case .freehand: return "Vẽ tay"
         case .ellipse: return "Khoanh tròn"
         case .rectangle: return "Chữ nhật"
-        case .freehand: return "Vẽ tay"
         case .text: return "Chữ"
         }
     }
 
     var systemImage: String {
         switch self {
+        case .freehand: return "scribble.variable"
         case .ellipse: return "circle"
         case .rectangle: return "rectangle"
-        case .freehand: return "scribble.variable"
         case .text: return "textformat"
-        }
-    }
-}
-
-enum EditorStrokeSize: Int, CaseIterable, Identifiable {
-    case small = 0
-    case medium = 1
-    case large = 2
-
-    var id: Int { rawValue }
-
-    var lineWidthRatio: CGFloat {
-        switch self {
-        case .small: return 0.0055
-        case .medium: return 0.009
-        case .large: return 0.014
-        }
-    }
-
-    var fontSizeRatio: CGFloat {
-        switch self {
-        case .small: return 0.042
-        case .medium: return 0.058
-        case .large: return 0.078
-        }
-    }
-
-    var dotDiameter: CGFloat {
-        switch self {
-        case .small: return 6
-        case .medium: return 10
-        case .large: return 14
         }
     }
 }
@@ -76,28 +44,33 @@ private let editorColorPalette: [MarkupColorOption] = [
 ]
 
 enum PhotoAnnotation: Identifiable, Equatable {
+    case freehand(id: UUID, points: [CGPoint], colorHex: UInt32, lineWidthRatio: CGFloat)
     case ellipse(id: UUID, rect: CGRect, colorHex: UInt32, lineWidthRatio: CGFloat)
     case rectangle(id: UUID, rect: CGRect, colorHex: UInt32, lineWidthRatio: CGFloat)
-    case freehand(id: UUID, points: [CGPoint], colorHex: UInt32, lineWidthRatio: CGFloat)
     case text(id: UUID, value: String, center: CGPoint, colorHex: UInt32, fontSizeRatio: CGFloat)
 
     var id: UUID {
         switch self {
+        case .freehand(let id, _, _, _): return id
         case .ellipse(let id, _, _, _): return id
         case .rectangle(let id, _, _, _): return id
-        case .freehand(let id, _, _, _): return id
         case .text(let id, _, _, _, _): return id
         }
     }
 }
 
-/// Màn hình chỉnh sửa ảnh trực tiếp: vẽ khoanh tròn, chữ nhật, vẽ tay và thêm chữ,
-/// bấm "Xong" sẽ render chuẩn độ phân giải gốc và lưu đè vào ảnh gốc trong album PPV-Photo.
+/// Màn hình chỉnh sửa ảnh: mặc định Vẽ tay tự nắn nét mềm như bút mực, hỗ trợ Khoanh tròn,
+/// Chữ nhật, Chữ (kéo vị trí + chụm/tách 2 ngón hoặc thanh kéo để chỉnh cỡ), lưu đè ảnh gốc khi bấm Xong.
 struct PhotoEditorModalView: View {
     let photo: AlbumPhoto
     @ObservedObject var galleryStore: GalleryStore
     let onClose: () -> Void
     let onSaved: (Bool) -> Void
+
+    private static let minLineRatio: CGFloat = 0.003
+    private static let maxLineRatio: CGFloat = 0.018
+    private static let minFontRatio: CGFloat = 0.024
+    private static let maxFontRatio: CGFloat = 0.120
 
     @State private var baseImage: UIImage? = nil
     @State private var isLoadingImage: Bool = true
@@ -105,11 +78,18 @@ struct PhotoEditorModalView: View {
 
     @State private var selectedTool: EditorTool = .freehand
     @State private var selectedColorHex: UInt32 = 0xEF4444
-    @State private var selectedSize: EditorStrokeSize = .medium
+    /// Giá trị thanh kéo kích cỡ liên tục (0.0 ... 1.0)
+    @State private var sizeSliderValue: CGFloat = 0.35
 
     @State private var annotations: [PhotoAnnotation] = []
     @State private var redoStack: [PhotoAnnotation] = []
     @State private var draftAnnotation: PhotoAnnotation? = nil
+
+    // Selected & interactive text annotation
+    @State private var selectedTextId: UUID? = nil
+    @State private var draggingTextId: UUID? = nil
+    @State private var dragTextOrigin: CGPoint = .zero
+    @State private var pinchStartFontRatio: CGFloat? = nil
 
     // Text editor popup
     @State private var textComposerOpen: Bool = false
@@ -118,9 +98,13 @@ struct PhotoEditorModalView: View {
     @State private var pendingTextCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)
     @FocusState private var textFieldFocused: Bool
 
-    // Dragging existing text annotations
-    @State private var draggingTextId: UUID? = nil
-    @State private var dragTextOrigin: CGPoint = .zero
+    private var currentLineWidthRatio: CGFloat {
+        Self.minLineRatio + sizeSliderValue * (Self.maxLineRatio - Self.minLineRatio)
+    }
+
+    private var currentFontSizeRatio: CGFloat {
+        Self.minFontRatio + sizeSliderValue * (Self.maxFontRatio - Self.minFontRatio)
+    }
 
     var body: some View {
         ZStack {
@@ -143,8 +127,7 @@ struct PhotoEditorModalView: View {
         }
         .task(id: photo.id) {
             isLoadingImage = true
-            let loaded = await galleryStore.loadFullImage(for: photo.asset)
-            baseImage = loaded
+            baseImage = await galleryStore.loadFullImage(for: photo.asset)
             isLoadingImage = false
         }
     }
@@ -200,6 +183,7 @@ struct PhotoEditorModalView: View {
                     Button {
                         annotations.removeAll()
                         redoStack.removeAll()
+                        selectedTextId = nil
                     } label: {
                         Image(systemName: "trash")
                             .font(.system(size: 13.5, weight: .semibold))
@@ -262,7 +246,6 @@ struct PhotoEditorModalView: View {
                             .aspectRatio(contentMode: .fit)
                             .frame(width: frame.width, height: frame.height)
 
-                        // Vector shapes & freehand layer
                         Canvas { ctx, size in
                             let canvasMin = min(size.width, size.height)
                             for item in annotations {
@@ -275,28 +258,27 @@ struct PhotoEditorModalView: View {
                         .frame(width: frame.width, height: frame.height)
                         .allowsHitTesting(false)
 
-                        // Interactive gesture capture layer for drawing / placing text
                         Color.clear
                             .contentShape(Rectangle())
                             .frame(width: frame.width, height: frame.height)
                             .gesture(drawingGesture(in: frame.size))
 
-                        // Placed text annotations (draggable + tappable to edit)
                         ForEach(textAnnotations) { item in
                             if case .text(let id, let value, let center, let hex, let fontRatio) = item {
+                                let isSelected = (selectedTextId == id)
                                 let fontSize = max(12, minSide * fontRatio)
                                 Text(value)
                                     .font(.system(size: fontSize, weight: .bold))
                                     .foregroundColor(Color(hex: hex))
                                     .multilineTextAlignment(.center)
                                     .shadow(color: .black.opacity(0.85), radius: max(2, fontSize * 0.14), x: 0, y: 1)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
                                     .background(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                                             .stroke(
-                                                selectedTool == .text ? Color.white.opacity(0.4) : Color.clear,
-                                                style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                                                isSelected ? Color(hex: 0x38BDF8) : (selectedTool == .text ? Color.white.opacity(0.35) : Color.clear),
+                                                style: StrokeStyle(lineWidth: isSelected ? 1.5 : 1, dash: isSelected ? [] : [4, 3])
                                             )
                                     )
                                     .position(
@@ -304,7 +286,11 @@ struct PhotoEditorModalView: View {
                                         y: center.y * frame.height
                                     )
                                     .onTapGesture {
-                                        openTextEditor(existingId: id, currentText: value, center: center, colorHex: hex)
+                                        if isSelected {
+                                            openTextEditor(existingId: id, currentText: value, center: center, colorHex: hex)
+                                        } else {
+                                            selectTextAnnotation(id: id, colorHex: hex, fontRatio: fontRatio)
+                                        }
                                     }
                                     .gesture(
                                         DragGesture(minimumDistance: 3)
@@ -312,6 +298,7 @@ struct PhotoEditorModalView: View {
                                                 if draggingTextId != id {
                                                     draggingTextId = id
                                                     dragTextOrigin = center
+                                                    selectTextAnnotation(id: id, colorHex: hex, fontRatio: fontRatio)
                                                 }
                                                 let dx = valueDrag.translation.width / max(1, frame.width)
                                                 let dy = valueDrag.translation.height / max(1, frame.height)
@@ -330,6 +317,7 @@ struct PhotoEditorModalView: View {
                     }
                     .frame(width: frame.width, height: frame.height)
                     .clipped()
+                    .simultaneousGesture(textPinchGesture)
                     .position(x: geo.size.width / 2, y: geo.size.height / 2)
                 } else {
                     Text("Không thể tải ảnh")
@@ -343,67 +331,115 @@ struct PhotoEditorModalView: View {
         .padding(.horizontal, 10)
     }
 
+    /// Chụm/tách 2 ngón trên vùng ảnh để phóng to / thu nhỏ chữ đang chọn.
+    private var textPinchGesture: some Gesture {
+        MagnificationGesture()
+            .onChanged { scale in
+                guard let id = selectedTextId ?? textAnnotations.last?.id,
+                      let idx = annotations.firstIndex(where: { $0.id == id }),
+                      case .text(_, let value, let center, let hex, let currentRatio) = annotations[idx] else {
+                    return
+                }
+                if selectedTextId == nil {
+                    selectedTextId = id
+                }
+                if pinchStartFontRatio == nil {
+                    pinchStartFontRatio = currentRatio
+                }
+                let base = pinchStartFontRatio ?? currentRatio
+                let clamped = min(max(base * scale, Self.minFontRatio), Self.maxFontRatio)
+                annotations[idx] = .text(id: id, value: value, center: center, colorHex: hex, fontSizeRatio: clamped)
+                sizeSliderValue = (clamped - Self.minFontRatio) / (Self.maxFontRatio - Self.minFontRatio)
+            }
+            .onEnded { _ in
+                pinchStartFontRatio = nil
+            }
+    }
+
     // MARK: - Bottom Toolbar
 
     private var bottomToolbar: some View {
-        VStack(spacing: 12) {
-            // Color & stroke size row
-            HStack(spacing: 0) {
-                HStack(spacing: 11) {
-                    ForEach(editorColorPalette) { option in
-                        let active = selectedColorHex == option.hex
-                        Button {
-                            selectedColorHex = option.hex
-                        } label: {
-                            Circle()
-                                .fill(option.color)
-                                .frame(width: 24, height: 24)
-                                .overlay(
-                                    Circle()
-                                        .stroke(
-                                            option.hex == 0x18181B ? Color.white.opacity(0.45) : Color.clear,
-                                            lineWidth: 1
-                                        )
-                                )
-                                .overlay(
-                                    Circle()
-                                        .stroke(Color.white, lineWidth: active ? 2.5 : 0)
-                                        .padding(-3)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
+        VStack(spacing: 10) {
+            // Row 1: Continuous size slider (nét bút hoặc cỡ chữ)
+            HStack(spacing: 12) {
+                if selectedTool == .text || selectedTextId != nil {
+                    Text("Aa")
+                        .font(.system(size: 11 + sizeSliderValue * 8, weight: .bold))
+                        .foregroundColor(Color(hex: selectedColorHex == 0x18181B ? 0xFFFFFF : selectedColorHex))
+                        .frame(width: 26, height: 22)
+                } else {
+                    Circle()
+                        .fill(Color(hex: selectedColorHex == 0x18181B ? 0xFFFFFF : selectedColorHex))
+                        .frame(width: 4 + sizeSliderValue * 14, height: 4 + sizeSliderValue * 14)
+                        .frame(width: 26, height: 22)
                 }
 
-                Spacer()
-
-                Rectangle()
-                    .fill(Color.white.opacity(0.14))
-                    .frame(width: 1, height: 20)
-                    .padding(.horizontal, 10)
-
-                HStack(spacing: 10) {
-                    ForEach(EditorStrokeSize.allCases) { sizeOpt in
-                        let active = selectedSize == sizeOpt
-                        Button {
-                            selectedSize = sizeOpt
-                        } label: {
-                            ZStack {
-                                Circle()
-                                    .fill(active ? Color.white.opacity(0.16) : Color.clear)
-                                    .frame(width: 28, height: 28)
-                                Circle()
-                                    .fill(active ? Color.white : Color.white.opacity(0.55))
-                                    .frame(width: sizeOpt.dotDiameter, height: sizeOpt.dotDiameter)
-                            }
+                Slider(value: $sizeSliderValue, in: 0...1)
+                    .tint(.white)
+                    .onChange(of: sizeSliderValue) { newVal in
+                        guard let selId = selectedTextId,
+                              let idx = annotations.firstIndex(where: { $0.id == selId }),
+                              case .text(_, let value, let center, let hex, _) = annotations[idx] else {
+                            return
                         }
-                        .buttonStyle(.plain)
+                        let newRatio = Self.minFontRatio + newVal * (Self.maxFontRatio - Self.minFontRatio)
+                        annotations[idx] = .text(id: selId, value: value, center: center, colorHex: hex, fontSizeRatio: newRatio)
                     }
+
+                if selectedTextId != nil {
+                    Button {
+                        if let selId = selectedTextId,
+                           let item = annotations.first(where: { $0.id == selId }),
+                           case .text(_, let val, let center, let hex, _) = item {
+                            openTextEditor(existingId: selId, currentText: val, center: center, colorHex: hex)
+                        }
+                    } label: {
+                        Text("Sửa chữ")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
+                            .background(Color.white.opacity(0.14))
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 16)
 
-            // Tool selector row
+            // Row 2: Color swatches
+            HStack(spacing: 14) {
+                ForEach(editorColorPalette) { option in
+                    let active = selectedColorHex == option.hex
+                    Button {
+                        selectedColorHex = option.hex
+                        if let selId = selectedTextId,
+                           let idx = annotations.firstIndex(where: { $0.id == selId }),
+                           case .text(_, let val, let center, _, let ratio) = annotations[idx] {
+                            annotations[idx] = .text(id: selId, value: val, center: center, colorHex: option.hex, fontSizeRatio: ratio)
+                        }
+                    } label: {
+                        Circle()
+                            .fill(option.color)
+                            .frame(width: 26, height: 26)
+                            .overlay(
+                                Circle()
+                                    .stroke(
+                                        option.hex == 0x18181B ? Color.white.opacity(0.45) : Color.clear,
+                                        lineWidth: 1
+                                    )
+                            )
+                            .overlay(
+                                Circle()
+                                    .stroke(Color.white, lineWidth: active ? 2.5 : 0)
+                                    .padding(-3)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            // Row 3: Tool selector
             HStack(spacing: 8) {
                 ForEach(EditorTool.allCases) { tool in
                     let active = selectedTool == tool
@@ -412,6 +448,9 @@ struct PhotoEditorModalView: View {
                             openTextEditor(existingId: nil, currentText: "", center: CGPoint(x: 0.5, y: 0.5), colorHex: selectedColorHex)
                         } else {
                             selectedTool = tool
+                            if tool != .text {
+                                selectedTextId = nil
+                            }
                         }
                     } label: {
                         VStack(spacing: 5) {
@@ -423,7 +462,7 @@ struct PhotoEditorModalView: View {
                         }
                         .foregroundColor(active ? .white : .white.opacity(0.62))
                         .frame(maxWidth: .infinity)
-                        .frame(height: 52)
+                        .frame(height: 50)
                         .background(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .fill(active ? Color.white.opacity(0.14) : Color.white.opacity(0.04))
@@ -438,7 +477,7 @@ struct PhotoEditorModalView: View {
             }
             .padding(.horizontal, 12)
         }
-        .padding(.top, 12)
+        .padding(.top, 10)
         .padding(.bottom, 14)
         .background(Color(hex: 0x121215))
     }
@@ -460,6 +499,7 @@ struct PhotoEditorModalView: View {
                     if let existingId = editingTextId {
                         Button {
                             annotations.removeAll { $0.id == existingId }
+                            if selectedTextId == existingId { selectedTextId = nil }
                             dismissTextComposer()
                         } label: {
                             Label("Xoá", systemImage: "trash")
@@ -531,12 +571,23 @@ struct PhotoEditorModalView: View {
         }
     }
 
+    private func selectTextAnnotation(id: UUID, colorHex: UInt32, fontRatio: CGFloat) {
+        selectedTextId = id
+        selectedColorHex = colorHex
+        let slider = (fontRatio - Self.minFontRatio) / (Self.maxFontRatio - Self.minFontRatio)
+        sizeSliderValue = min(max(slider, 0), 1)
+    }
+
     private func drawingGesture(in size: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
                 guard size.width > 1, size.height > 1 else { return }
                 let startNorm = normalize(value.startLocation, in: size)
                 let currNorm = normalize(value.location, in: size)
+
+                if selectedTool != .text && selectedTextId != nil {
+                    selectedTextId = nil
+                }
 
                 switch selectedTool {
                 case .ellipse:
@@ -545,7 +596,7 @@ struct PhotoEditorModalView: View {
                         id: UUID(),
                         rect: rect,
                         colorHex: selectedColorHex,
-                        lineWidthRatio: selectedSize.lineWidthRatio
+                        lineWidthRatio: currentLineWidthRatio
                     )
                 case .rectangle:
                     let rect = normalizedRect(from: startNorm, to: currNorm)
@@ -553,14 +604,14 @@ struct PhotoEditorModalView: View {
                         id: UUID(),
                         rect: rect,
                         colorHex: selectedColorHex,
-                        lineWidthRatio: selectedSize.lineWidthRatio
+                        lineWidthRatio: currentLineWidthRatio
                     )
                 case .freehand:
                     if case .freehand(let id, var pts, let hex, let lw) = draftAnnotation {
                         if let last = pts.last {
                             let dx = currNorm.x - last.x
                             let dy = currNorm.y - last.y
-                            if dx * dx + dy * dy >= 0.00001 {
+                            if dx * dx + dy * dy >= 0.000018 {
                                 pts.append(currNorm)
                             }
                         } else {
@@ -572,7 +623,7 @@ struct PhotoEditorModalView: View {
                             id: UUID(),
                             points: [startNorm, currNorm],
                             colorHex: selectedColorHex,
-                            lineWidthRatio: selectedSize.lineWidthRatio
+                            lineWidthRatio: currentLineWidthRatio
                         )
                     }
                 case .text:
@@ -599,9 +650,10 @@ struct PhotoEditorModalView: View {
                     guard rect.width > 0.01 || rect.height > 0.01 else { return }
                     annotations.append(draft)
                     redoStack.removeAll()
-                case .freehand(_, let pts, _, _):
+                case .freehand(let id, let pts, let hex, let lw):
                     guard pts.count >= 2 else { return }
-                    annotations.append(draft)
+                    let smoothed = StrokeSmoother.smooth(pts)
+                    annotations.append(.freehand(id: id, points: smoothed, colorHex: hex, lineWidthRatio: lw))
                     redoStack.removeAll()
                 case .text:
                     break
@@ -618,7 +670,7 @@ struct PhotoEditorModalView: View {
                 width: normRect.width * size.width,
                 height: normRect.height * size.height
             )
-            let lineWidth = max(2, minSide * lwRatio)
+            let lineWidth = max(1.5, minSide * lwRatio)
             ctx.stroke(Path(ellipseIn: r), with: .color(Color(hex: hex)), lineWidth: lineWidth)
 
         case .rectangle(_, let normRect, let hex, let lwRatio):
@@ -628,7 +680,7 @@ struct PhotoEditorModalView: View {
                 width: normRect.width * size.width,
                 height: normRect.height * size.height
             )
-            let lineWidth = max(2, minSide * lwRatio)
+            let lineWidth = max(1.5, minSide * lwRatio)
             let corner = min(min(r.width, r.height) * 0.08, minSide * 0.018)
             ctx.stroke(
                 Path(roundedRect: r, cornerRadius: corner),
@@ -638,13 +690,8 @@ struct PhotoEditorModalView: View {
 
         case .freehand(_, let normPts, let hex, let lwRatio):
             guard normPts.count >= 2 else { return }
-            var path = Path()
-            let first = CGPoint(x: normPts[0].x * size.width, y: normPts[0].y * size.height)
-            path.move(to: first)
-            for pt in normPts.dropFirst() {
-                path.addLine(to: CGPoint(x: pt.x * size.width, y: pt.y * size.height))
-            }
-            let lineWidth = max(2, minSide * lwRatio)
+            let path = StrokeSmoother.swiftUIPath(from: normPts, in: size)
+            let lineWidth = max(1.5, minSide * lwRatio)
             ctx.stroke(
                 path,
                 with: .color(Color(hex: hex)),
@@ -683,25 +730,29 @@ struct PhotoEditorModalView: View {
         if let existingId = editingTextId {
             if trimmed.isEmpty {
                 annotations.removeAll { $0.id == existingId }
+                if selectedTextId == existingId { selectedTextId = nil }
             } else if let idx = annotations.firstIndex(where: { $0.id == existingId }) {
                 annotations[idx] = .text(
                     id: existingId,
                     value: trimmed,
                     center: pendingTextCenter,
                     colorHex: selectedColorHex,
-                    fontSizeRatio: selectedSize.fontSizeRatio
+                    fontSizeRatio: currentFontSizeRatio
                 )
+                selectedTextId = existingId
             }
         } else if !trimmed.isEmpty {
+            let newId = UUID()
             annotations.append(
                 .text(
-                    id: UUID(),
+                    id: newId,
                     value: trimmed,
                     center: pendingTextCenter,
                     colorHex: selectedColorHex,
-                    fontSizeRatio: selectedSize.fontSizeRatio
+                    fontSizeRatio: currentFontSizeRatio
                 )
             )
+            selectedTextId = newId
             redoStack.removeAll()
         }
         dismissTextComposer()
@@ -715,6 +766,7 @@ struct PhotoEditorModalView: View {
 
     private func undo() {
         guard let last = annotations.popLast() else { return }
+        if selectedTextId == last.id { selectedTextId = nil }
         redoStack.append(last)
     }
 
@@ -724,11 +776,7 @@ struct PhotoEditorModalView: View {
     }
 
     private func commitSave() {
-        guard let baseImage else {
-            onClose()
-            return
-        }
-        guard !annotations.isEmpty else {
+        guard let baseImage, !annotations.isEmpty else {
             onClose()
             return
         }
@@ -783,6 +831,77 @@ struct PhotoEditorModalView: View {
     }
 }
 
+// MARK: - Ink-Pen Stroke Smoothing (Midpoint Quadratic Bézier + Laplacian Filter)
+
+enum StrokeSmoother {
+    /// Nắn nhẹ các điểm chạm bằng bộ lọc trung bình trượt 2 lượt (giữ nguyên điểm đầu/cuối)
+    /// để triệt tiêu độ run tay nhưng vẫn giữ đúng hình dáng nét chữ.
+    static func smooth(_ points: [CGPoint], passes: Int = 2) -> [CGPoint] {
+        guard points.count >= 4 else { return points }
+        var current = points
+        for _ in 0..<passes {
+            var next = current
+            for i in 1..<(current.count - 1) {
+                let prev = current[i - 1]
+                let mid = current[i]
+                let after = current[i + 1]
+                next[i] = CGPoint(
+                    x: prev.x * 0.25 + mid.x * 0.5 + after.x * 0.25,
+                    y: prev.y * 0.25 + mid.y * 0.5 + after.y * 0.25
+                )
+            }
+            current = next
+        }
+        return current
+    }
+
+    static func swiftUIPath(from normPoints: [CGPoint], in size: CGSize) -> Path {
+        let pts = normPoints.map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) }
+        var path = Path()
+        guard let first = pts.first else { return path }
+        path.move(to: first)
+        if pts.count == 2 {
+            path.addLine(to: pts[1])
+            return path
+        }
+        let firstMid = midpoint(pts[0], pts[1])
+        path.addLine(to: firstMid)
+        for i in 1..<(pts.count - 1) {
+            let mid = midpoint(pts[i], pts[i + 1])
+            path.addQuadCurve(to: mid, control: pts[i])
+        }
+        if let last = pts.last {
+            path.addLine(to: last)
+        }
+        return path
+    }
+
+    static func uiBezierPath(from normPoints: [CGPoint], in size: CGSize) -> UIBezierPath {
+        let pts = normPoints.map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) }
+        let path = UIBezierPath()
+        guard let first = pts.first else { return path }
+        path.move(to: first)
+        if pts.count == 2 {
+            path.addLine(to: pts[1])
+            return path
+        }
+        let firstMid = midpoint(pts[0], pts[1])
+        path.addLine(to: firstMid)
+        for i in 1..<(pts.count - 1) {
+            let mid = midpoint(pts[i], pts[i + 1])
+            path.addQuadCurve(to: mid, controlPoint: pts[i])
+        }
+        if let last = pts.last {
+            path.addLine(to: last)
+        }
+        return path
+    }
+
+    private static func midpoint(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
+        CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
+    }
+}
+
 // MARK: - High-Resolution CoreGraphics Renderer
 
 enum PhotoAnnotationRenderer {
@@ -831,14 +950,10 @@ enum PhotoAnnotationRenderer {
 
                 case .freehand(_, let normPts, let hex, let lwRatio):
                     guard normPts.count >= 2 else { continue }
-                    let bezier = UIBezierPath()
+                    let bezier = StrokeSmoother.uiBezierPath(from: normPts, in: outSize)
                     bezier.lineWidth = max(2, minSide * lwRatio)
                     bezier.lineCapStyle = .round
                     bezier.lineJoinStyle = .round
-                    bezier.move(to: CGPoint(x: normPts[0].x * outSize.width, y: normPts[0].y * outSize.height))
-                    for pt in normPts.dropFirst() {
-                        bezier.addLine(to: CGPoint(x: pt.x * outSize.width, y: pt.y * outSize.height))
-                    }
                     UIColor(hex: hex).setStroke()
                     bezier.stroke()
 

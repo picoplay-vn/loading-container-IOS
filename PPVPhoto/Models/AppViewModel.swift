@@ -230,6 +230,7 @@ final class AppViewModel: ObservableObject {
         let currentFields = fields
         let currentTime = WatermarkEngine.currentTimeString()
         let targetAspect = photoOrientation.targetAspect
+        let softwareKelvin: Float? = cameraService.usesSoftwareKelvin ? cameraService.colorTemperatureKelvin : nil
 
         Task {
             guard let rawImage = await cameraService.capturePhoto() else {
@@ -242,7 +243,8 @@ final class AppViewModel: ObservableObject {
                     rawImage,
                     targetAspect: targetAspect,
                     fields: currentFields,
-                    timeString: currentTime
+                    timeString: currentTime,
+                    softwareKelvin: softwareKelvin
                 )
             }.value
 
@@ -252,10 +254,9 @@ final class AppViewModel: ObservableObject {
             }
 
             let savedToAlbum = await galleryStore.saveToPhotosLibrary(jpegDataList: [result.jpegData])
-            showToast(
-                savedToAlbum ? "Đã lưu vào album PPV-Photo ✓" : "Vui lòng cho phép quyền Lưu ảnh trong Cài đặt",
-                durationSeconds: 1.4
-            )
+            if !savedToAlbum {
+                showToast("Vui lòng cho phép quyền Lưu ảnh trong Cài đặt", durationSeconds: 1.8)
+            }
         }
     }
 

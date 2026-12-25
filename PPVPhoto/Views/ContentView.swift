@@ -24,6 +24,7 @@ struct ContentView: View {
                 controlPanel
                     .frame(maxWidth: .infinity)
             }
+            .ignoresSafeArea(.keyboard, edges: .bottom)
 
             // Big Edit floating overlay (avoid keyboard covering panel)
             if let activeField = viewModel.activeField {
@@ -123,6 +124,19 @@ struct ContentView: View {
         .preferredColorScheme(.dark)
     }
 
+    // MARK: - Software Kelvin Preview Tint
+
+    @ViewBuilder
+    private func softwareKelvinOverlay(kelvin: Float) -> some View {
+        let delta = Double(kelvin - 5500) / 3000.0
+        if abs(delta) > 0.03 {
+            let tintColor = delta > 0 ? Color(hex: 0xFF9E2C) : Color(hex: 0x4DA3FF)
+            tintColor
+                .opacity(min(abs(delta) * 0.24, 0.24))
+                .blendMode(.color)
+        }
+    }
+
     // MARK: - Background
 
     private var backgroundGradient: some View {
@@ -163,6 +177,12 @@ struct ContentView: View {
                         onTapFocus: { pt in viewModel.cameraService.focus(at: pt) },
                         onZoomChanged: { zoom in viewModel.cameraService.setDisplayZoom(zoom) }
                     )
+
+                    if viewModel.cameraService.usesSoftwareKelvin,
+                       let kelvin = viewModel.cameraService.colorTemperatureKelvin {
+                        softwareKelvinOverlay(kelvin: kelvin)
+                            .allowsHitTesting(false)
+                    }
 
                     LiveWatermarkOverlayView(
                         fields: viewModel.fields,
