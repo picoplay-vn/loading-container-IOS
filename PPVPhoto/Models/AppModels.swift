@@ -1,4 +1,5 @@
 import AVFoundation
+import Photos
 import SwiftUI
 import UIKit
 
@@ -231,21 +232,17 @@ struct SavedPreset: Codable, Identifiable, Equatable {
     var fields: OverlayFields
 }
 
-struct GalleryItem: Codable, Identifiable, Equatable {
-    let id: String
-    let fileName: String
-    let timestamp: TimeInterval
-    let number: Int
+struct AlbumPhoto: Identifiable, Equatable {
+    let asset: PHAsset
+    let revision: Int
 
-    var date: Date { Date(timeIntervalSince1970: timestamp) }
+    var id: String { asset.localIdentifier }
+    var creationDate: Date { asset.creationDate ?? Date.distantPast }
 
-    var downloadFileName: String {
-        let cal = Calendar.current
-        let d = date
-        let mm = String(format: "%02d", cal.component(.month, from: d))
-        let dd = String(format: "%02d", cal.component(.day, from: d))
-        let yy = String(format: "%02d", cal.component(.year, from: d) % 100)
-        return "img_\(number)_\(mm)_\(dd)_\(yy).jpg"
+    static func == (lhs: AlbumPhoto, rhs: AlbumPhoto) -> Bool {
+        lhs.id == rhs.id &&
+        lhs.revision == rhs.revision &&
+        lhs.asset.modificationDate == rhs.asset.modificationDate
     }
 }
 
@@ -259,7 +256,7 @@ struct PendingPreview: Identifiable {
     let id = UUID()
     let jpegData: Data
     let image: UIImage
-    var savedItem: GalleryItem?
+    var savedToAlbum: Bool = false
 }
 
 // MARK: - Color Helpers

@@ -37,8 +37,9 @@ final class AppViewModel: ObservableObject {
     // Modals
     @Published var presetModalOpen: Bool = false
     @Published var galleryOpen: Bool = false
+    @Published var isGallerySelectionMode: Bool = false
     @Published var selectedIds: Set<String> = []
-    @Published var lightboxItem: GalleryItem? = nil
+    @Published var editingPhoto: AlbumPhoto? = nil
     @Published var pendingPreview: PendingPreview? = nil
 
     // Batch Upload
@@ -238,11 +239,10 @@ final class AppViewModel: ObservableObject {
                 return
             }
 
-            galleryStore.addPhoto(jpegData: result.jpegData)
             let savedToAlbum = await galleryStore.saveToPhotosLibrary(jpegDataList: [result.jpegData])
             showToast(
-                savedToAlbum ? "Đã lưu vào album PPV-Photo ✓" : "Đã lưu ảnh ✓",
-                durationSeconds: 1.3
+                savedToAlbum ? "Đã lưu vào album PPV-Photo ✓" : "Vui lòng cho phép quyền Lưu ảnh trong Cài đặt",
+                durationSeconds: 1.4
             )
         }
     }
@@ -355,7 +355,7 @@ final class AppViewModel: ObservableObject {
                     showToast("Không mở được ảnh này")
                     return
                 }
-                pendingPreview = PendingPreview(jpegData: result.jpegData, image: result.image, savedItem: nil)
+                pendingPreview = PendingPreview(jpegData: result.jpegData, image: result.image, savedToAlbum: false)
                 return
             }
 
@@ -395,30 +395,34 @@ final class AppViewModel: ObservableObject {
     // MARK: - Single Preview Modal Actions
 
     func savePendingPreview() {
-        guard var preview = pendingPreview else { return }
-        if preview.savedItem == nil {
-            preview.savedItem = galleryStore.addPhoto(jpegData: preview.jpegData)
-        }
+        guard let preview = pendingPreview else { return }
         let jpeg = preview.jpegData
+        let alreadySaved = preview.savedToAlbum
         pendingPreview = nil
         Task {
+            if alreadySaved {
+                showToast("Đã lưu vào album PPV-Photo ✓")
+                return
+            }
             let ok = await galleryStore.saveToPhotosLibrary(jpegDataList: [jpeg])
-            showToast(ok ? "Đã lưu ảnh về máy ✓" : "Đã lưu vào Ảnh đã chụp ✓")
+            showToast(ok ? "Đã lưu vào album PPV-Photo ✓" : "Vui lòng cho phép quyền Lưu ảnh trong Cài đặt")
         }
     }
 
     func sharePendingPreview() {
         guard var preview = pendingPreview else { return }
-        let item: GalleryItem
-        if let existing = preview.savedItem {
-            item = existing
-        } else {
-            let added = galleryStore.addPhoto(jpegData: preview.jpegData)
-            preview.savedItem = added
+        let jpeg = preview.jpegData
+        if !preview.savedToAlbum {
+            preview.savedToAlbum = true
             pendingPreview = preview
-            item = added
+            Task {
+                _ = await galleryStore.saveToPhotosLibrary(jpegDataList: [jpeg])
+            }
         }
-        presentShare(for: [item])
+        let urls = galleryStore.prepareShareURLs(from: [jpeg])
+        guard !urls.isEmpty else { return }
+        shareURLs = urls
+        isShareSheetPresented = true
     }
 
     // MARK: - Batch Upload Review Actions
@@ -435,24 +439,31 @@ final class AppViewModel: ObservableObject {
 
     func confirmUploadBatch() {
         guard !uploadBatch.isEmpty else { return }
-        let itemsToSave = uploadBatch
-        let saved = itemsToSave.map { galleryStore.addPhoto(jpegData: $0.jpegData) }
+        let jpegs = uploadBatch.map(\.jpegData)
         uploadBatch = []
         uploadViewerIndex = nil
 
-        let jpegs = itemsToSave.map(\.jpegData)
         Task {
-            _ = await galleryStore.saveToPhotosLibrary(jpegDataList: jpegs)
-            showToast("Đã thêm \(saved.count) ảnh vào thư viện ✓")
+            let ok = await galleryStore.saveToPhotosLibrary(jpegDataList: jpegs)
+            showToast(
+                ok ? "Đã lưu \(jpegs.count) ảnh vào album PPV-Photo ✓" : "Vui lòng cho phép quyền Lưu ảnh trong Cài đặt"
+            )
         }
     }
 
     func shareUploadBatch() {
         guard !uploadBatch.isEmpty else { return }
-        let saved = uploadBatch.map { galleryStore.addPhoto(jpegData: $0.jpegData) }
+        let jpegs = uploadBatch.map(\.jpegData)
         uploadBatch = []
         uploadViewerIndex = nil
-        presentShare(for: saved)
+
+        Task {
+            _ = await galleryStore.saveToPhotosLibrary(jpegDataList: jpegs)
+        }
+        let urls = galleryStore.prepareShareURLs(from: jpegs)
+        guard !urls.isEmpty else { return }
+        shareURLs = urls
+        isShareSheetPresented = true
     }
 
     func discardUploadBatch() {
@@ -463,9 +474,34 @@ final class AppViewModel: ObservableObject {
     // MARK: - Gallery Actions
 
     func openGallery() {
-        galleryStore.purgeOldPhotos()
         selectedIds = []
+        isGallerySelectionMode = false
+        editingPhoto = nil
         galleryOpen = true
+
+        Task {
+            if galleryStore.authorizationStatus == .notDetermined {
+                await galleryStore.requestAuthorizationAndRefresh()
+            } else {
+                galleryStore.refreshAlbum()
+            }
+        }
+    }
+
+    func closeGallery() {
+        selectedIds = []
+        isGallerySelectionMode = false
+        editingPhoto = nil
+        galleryOpen = false
+    }
+
+    func toggleGallerySelectionMode() {
+        if isGallerySelectionMode {
+            isGallerySelectionMode = false
+            selectedIds = []
+        } else {
+            isGallerySelectionMode = true
+        }
     }
 
     func toggleSelect(_ id: String) {
@@ -477,34 +513,42 @@ final class AppViewModel: ObservableObject {
     }
 
     func toggleSelectAll() {
-        if !galleryStore.items.isEmpty && selectedIds.count == galleryStore.items.count {
+        guard !galleryStore.items.isEmpty else { return }
+        if selectedIds.count == galleryStore.items.count {
             selectedIds = []
         } else {
+            isGallerySelectionMode = true
             selectedIds = Set(galleryStore.items.map(\.id))
         }
     }
 
     func deleteGalleryItems(_ ids: Set<String>) {
-        galleryStore.delete(ids: ids)
-        selectedIds.subtract(ids)
-        if let lb = lightboxItem, ids.contains(lb.id) {
-            lightboxItem = nil
-        }
-    }
+        guard !ids.isEmpty else { return }
+        let targets = galleryStore.items.filter { ids.contains($0.id) }
+        guard !targets.isEmpty else { return }
 
-    func downloadGalleryItems(_ targetItems: [GalleryItem]) {
-        guard !targetItems.isEmpty else { return }
-        let jpegs = targetItems.compactMap { galleryStore.loadData(for: $0) }
         Task {
-            let ok = await galleryStore.saveToPhotosLibrary(jpegDataList: jpegs)
-            showToast(ok ? "Đã lưu ảnh về máy ✓" : "Vui lòng cho phép quyền Lưu ảnh trong Cài đặt")
+            let ok = await galleryStore.deleteAssets(targets)
+            if ok {
+                selectedIds.subtract(ids)
+                if let editing = editingPhoto, ids.contains(editing.id) {
+                    editingPhoto = nil
+                }
+                if galleryStore.items.isEmpty {
+                    isGallerySelectionMode = false
+                }
+                showToast("Đã xoá \(targets.count) ảnh")
+            }
         }
     }
 
-    func presentShare(for targetItems: [GalleryItem]) {
-        let urls = galleryStore.prepareShareURLs(for: targetItems)
-        guard !urls.isEmpty else { return }
-        shareURLs = urls
-        isShareSheetPresented = true
+    func presentShare(for targetPhotos: [AlbumPhoto]) {
+        guard !targetPhotos.isEmpty else { return }
+        Task {
+            let urls = await galleryStore.prepareShareURLs(for: targetPhotos)
+            guard !urls.isEmpty else { return }
+            shareURLs = urls
+            isShareSheetPresented = true
+        }
     }
 }

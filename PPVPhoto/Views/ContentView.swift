@@ -102,7 +102,7 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
-                viewModel.galleryStore.purgeOldPhotos()
+                viewModel.galleryStore.refreshAlbum()
                 viewModel.cameraService.start()
             } else if phase == .background {
                 viewModel.cameraService.stop()
@@ -425,8 +425,8 @@ struct ContentView: View {
                     matching: .images
                 ) {
                     VStack(spacing: 4) {
-                        Image(systemName: "photo.badge.plus")
-                            .font(.system(size: 19, weight: .semibold))
+                        Image(systemName: "plus")
+                            .font(.system(size: 20, weight: .semibold))
                             .foregroundColor(.white)
                             .frame(width: 44, height: 44)
                             .background(Color(hex: 0x1C1C1E, opacity: 0.45))
@@ -447,15 +447,30 @@ struct ContentView: View {
                 } label: {
                     VStack(spacing: 4) {
                         ZStack(alignment: .topTrailing) {
-                            Image(systemName: "photo.stack")
-                                .font(.system(size: 19, weight: .semibold))
-                                .foregroundColor(.white)
-                                .frame(width: 44, height: 44)
-                                .background(Color(hex: 0x1C1C1E, opacity: 0.45))
-                                .overlay(
-                                    Circle().stroke(Color.white.opacity(0.2), lineWidth: 1)
-                                )
-                                .clipShape(Circle())
+                            Group {
+                                if let latestThumb = viewModel.galleryStore.latestThumbnail {
+                                    Image(uiImage: latestThumb)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 44, height: 44)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .stroke(Color.white.opacity(0.35), lineWidth: 1.2)
+                                        )
+                                } else {
+                                    Image(systemName: "photo")
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundColor(.white.opacity(0.85))
+                                        .frame(width: 44, height: 44)
+                                        .background(Color(hex: 0x1C1C1E, opacity: 0.45))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .stroke(Color.white.opacity(0.2), lineWidth: 1)
+                                        )
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                            }
 
                             if !viewModel.galleryStore.items.isEmpty {
                                 Text(viewModel.galleryStore.items.count > 99 ? "99+" : "\(viewModel.galleryStore.items.count)")
@@ -465,7 +480,7 @@ struct ContentView: View {
                                     .frame(minWidth: 18, minHeight: 18)
                                     .background(Color(hex: 0xEF4444))
                                     .clipShape(Capsule())
-                                    .offset(x: 4, y: -3)
+                                    .offset(x: 5, y: -5)
                             }
                         }
                         Text("Ảnh đã chụp")

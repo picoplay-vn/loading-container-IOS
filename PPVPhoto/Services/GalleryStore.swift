@@ -1,170 +1,94 @@
 import Foundation
-import UIKit
 import Photos
+import UIKit
 
-/// Quản lý thư viện ảnh nội bộ (lưu tối đa 3 ngày, tối đa 60 ảnh, tự dọn ảnh quá hạn),
-/// bộ đếm số thứ tự ảnh theo ngày, lưu vào Photos Library và xuất file chia sẻ.
+/// Quản lý trực tiếp album ảnh "PPV-Photo" do app tạo trong iOS Photos Library:
+/// đọc danh sách ảnh, thumbnail cache, lưu ảnh mới, lưu đè ảnh sau khi chỉnh sửa, xoá và chia sẻ.
 @MainActor
-final class GalleryStore: ObservableObject {
+final class GalleryStore: NSObject, ObservableObject {
     static let maxItems = 60
-    static let retentionDays = 3
+    static let photosAlbumName = "PPV-Photo"
 
-    @Published private(set) var items: [GalleryItem] = []
+    @Published private(set) var items: [AlbumPhoto] = []
+    @Published private(set) var latestThumbnail: UIImage? = nil
+    @Published private(set) var authorizationStatus: PHAuthorizationStatus
 
     private let fileManager = FileManager.default
+    private let imageManager = PHCachingImageManager()
     private let counterDateKey = "ppv_img_counter_date_v1"
     private let counterNumKey = "ppv_img_counter_num_v1"
 
-    private var galleryDir: URL {
-        let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = base.appendingPathComponent("PPVGallery", isDirectory: true)
-        if !fileManager.fileExists(atPath: dir.path) {
-            try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
-        return dir
+    private var revisionMap: [String: Int] = [:]
+    private var thumbnailCache: [String: UIImage] = [:]
+
+    override init() {
+        self.authorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        super.init()
+        PHPhotoLibrary.shared().register(self)
+        refreshAlbum()
     }
 
-    private var indexFileURL: URL {
-        galleryDir.appendingPathComponent("gallery_index.json")
+    deinit {
+        PHPhotoLibrary.shared().unregisterChangeObserver(self)
     }
 
-    init() {
-        loadAndPurge()
+    var hasPhotoAccess: Bool {
+        authorizationStatus == .authorized || authorizationStatus == .limited
     }
 
-    func fileURL(for item: GalleryItem) -> URL {
-        galleryDir.appendingPathComponent(item.fileName)
+    // MARK: - Album Fetch & Sync
+
+    func requestAuthorizationAndRefresh() async {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        authorizationStatus = status
+        refreshAlbum()
     }
 
-    func loadImage(for item: GalleryItem) -> UIImage? {
-        UIImage(contentsOfFile: fileURL(for: item).path)
-    }
+    func refreshAlbum() {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        authorizationStatus = status
 
-    func loadData(for item: GalleryItem) -> Data? {
-        try? Data(contentsOf: fileURL(for: item))
-    }
-
-    func isWithinRetentionDays(_ timestamp: TimeInterval, now: Date = Date()) -> Bool {
-        let cal = Calendar.current
-        let startOfToday = cal.startOfDay(for: now)
-        guard let cutoff = cal.date(byAdding: .day, value: -(Self.retentionDays - 1), to: startOfToday) else {
-            return true
-        }
-        return timestamp >= cutoff.timeIntervalSince1970
-    }
-
-    func loadAndPurge() {
-        guard let data = try? Data(contentsOf: indexFileURL),
-              let decoded = try? JSONDecoder().decode([GalleryItem].self, from: data) else {
+        guard status == .authorized || status == .limited else {
             items = []
+            latestThumbnail = nil
             return
         }
 
-        let now = Date()
-        var valid: [GalleryItem] = []
-        var expired: [GalleryItem] = []
-
-        for item in decoded {
-            let exists = fileManager.fileExists(atPath: fileURL(for: item).path)
-            if exists && isWithinRetentionDays(item.timestamp, now: now) {
-                valid.append(item)
-            } else {
-                expired.append(item)
-            }
+        guard let album = fetchExistingAlbum(named: Self.photosAlbumName) else {
+            items = []
+            latestThumbnail = nil
+            return
         }
 
-        valid.sort { $0.timestamp > $1.timestamp }
-        let kept = Array(valid.prefix(Self.maxItems))
-        let overflow = valid.count > Self.maxItems ? Array(valid.dropFirst(Self.maxItems)) : []
+        let fetchOptions = PHFetchOptions()
+        fetchOptions.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
 
-        for item in expired + overflow {
-            try? fileManager.removeItem(at: fileURL(for: item))
+        let result = PHAsset.fetchAssets(in: album, options: fetchOptions)
+        var fetched: [AlbumPhoto] = []
+        fetched.reserveCapacity(result.count)
+
+        result.enumerateObjects { asset, _, _ in
+            let rev = self.revisionMap[asset.localIdentifier] ?? 0
+            fetched.append(AlbumPhoto(asset: asset, revision: rev))
         }
 
-        items = kept
-        persistIndex()
+        items = fetched
+        updateLatestThumbnail()
     }
 
-    func purgeOldPhotos() {
-        let now = Date()
-        let expired = items.filter { !isWithinRetentionDays($0.timestamp, now: now) }
-        guard !expired.isEmpty else { return }
-        delete(ids: Set(expired.map(\.id)))
-    }
-
-    @discardableResult
-    func addPhoto(jpegData: Data) -> GalleryItem {
-        purgeOldPhotos()
-
-        let now = Date()
-        let ts = now.timeIntervalSince1970
-        let id = "\(Int(ts * 1000))_\(UUID().uuidString.prefix(6))"
-        let number = nextImageNumber(for: now)
-        let fileName = "\(id).jpg"
-        let item = GalleryItem(id: id, fileName: fileName, timestamp: ts, number: number)
-
-        try? jpegData.write(to: fileURL(for: item), options: .atomic)
-
-        var next = [item] + items
-        if next.count > Self.maxItems {
-            let dropped = Array(next.dropFirst(Self.maxItems))
-            for d in dropped {
-                try? fileManager.removeItem(at: fileURL(for: d))
-            }
-            next = Array(next.prefix(Self.maxItems))
-        }
-        items = next
-        persistIndex()
-        return item
-    }
-
-    func delete(ids: Set<String>) {
-        guard !ids.isEmpty else { return }
-        let toDelete = items.filter { ids.contains($0.id) }
-        for item in toDelete {
-            try? fileManager.removeItem(at: fileURL(for: item))
-        }
-        items.removeAll { ids.contains($0.id) }
-        persistIndex()
-    }
-
-    private func persistIndex() {
-        if let data = try? JSONEncoder().encode(items) {
-            try? data.write(to: indexFileURL, options: .atomic)
-        }
-    }
-
-    private func nextImageNumber(for date: Date) -> Int {
-        let cal = Calendar.current
-        let todayKey = String(
-            format: "%04d-%02d-%02d",
-            cal.component(.year, from: date),
-            cal.component(.month, from: date),
-            cal.component(.day, from: date)
-        )
-        let defaults = UserDefaults.standard
-        var n = 0
-        if defaults.string(forKey: counterDateKey) == todayKey {
-            n = defaults.integer(forKey: counterNumKey)
-        }
-        n += 1
-        defaults.set(todayKey, forKey: counterDateKey)
-        defaults.set(n, forKey: counterNumKey)
-        return n
-    }
-
-    // MARK: - Save to iOS Photos Library ("PPV-Photo" album) & Share URLs
-
-    static let photosAlbumName = "PPV-Photo"
-
-    private func fetchOrCreateAlbum(named title: String) async -> PHAssetCollection? {
+    private func fetchExistingAlbum(named title: String) -> PHAssetCollection? {
         let fetchOptions = PHFetchOptions()
         fetchOptions.predicate = NSPredicate(format: "title = %@", title)
-        if let existing = PHAssetCollection.fetchAssetCollections(
+        return PHAssetCollection.fetchAssetCollections(
             with: .album,
             subtype: .any,
             options: fetchOptions
-        ).firstObject {
+        ).firstObject
+    }
+
+    private func fetchOrCreateAlbum(named title: String) async -> PHAssetCollection? {
+        if let existing = fetchExistingAlbum(named: title) {
             return existing
         }
 
@@ -185,14 +109,110 @@ final class GalleryStore: ObservableObject {
         ).firstObject
     }
 
+    // MARK: - Thumbnails & Full Image
+
+    private func cacheKey(for photo: AlbumPhoto, targetSize: CGSize) -> String {
+        let modTs = Int(photo.asset.modificationDate?.timeIntervalSince1970 ?? 0)
+        return "\(photo.id)_\(photo.revision)_\(modTs)_\(Int(targetSize.width))x\(Int(targetSize.height))"
+    }
+
+    func cachedThumbnail(for photo: AlbumPhoto, targetSize: CGSize) -> UIImage? {
+        thumbnailCache[cacheKey(for: photo, targetSize: targetSize)]
+    }
+
+    @discardableResult
+    func requestThumbnail(
+        for photo: AlbumPhoto,
+        targetSize: CGSize,
+        completion: @escaping (UIImage?) -> Void
+    ) -> PHImageRequestID? {
+        let key = cacheKey(for: photo, targetSize: targetSize)
+        if let cached = thumbnailCache[key] {
+            completion(cached)
+            return nil
+        }
+
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .opportunistic
+        options.resizeMode = .fast
+        options.isNetworkAccessAllowed = true
+        options.version = .current
+
+        return imageManager.requestImage(
+            for: photo.asset,
+            targetSize: targetSize,
+            contentMode: .aspectFill,
+            options: options
+        ) { [weak self] image, info in
+            guard let image else { return }
+            let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+            Task { @MainActor [weak self] in
+                if let self, !isDegraded {
+                    if self.thumbnailCache.count > 240 {
+                        self.thumbnailCache.removeAll()
+                    }
+                    self.thumbnailCache[key] = image
+                }
+                completion(image)
+            }
+        }
+    }
+
+    func cancelImageRequest(_ requestID: PHImageRequestID) {
+        imageManager.cancelImageRequest(requestID)
+    }
+
+    func loadFullImage(for asset: PHAsset) async -> UIImage? {
+        await withCheckedContinuation { continuation in
+            let options = PHImageRequestOptions()
+            options.version = .current
+            options.deliveryMode = .highQualityFormat
+            options.isNetworkAccessAllowed = true
+
+            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+                guard let data, let image = UIImage(data: data) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: image.normalizedUp())
+            }
+        }
+    }
+
+    private func updateLatestThumbnail() {
+        guard let first = items.first else {
+            latestThumbnail = nil
+            return
+        }
+
+        let targetSize = CGSize(width: 132, height: 132)
+        if let cached = cachedThumbnail(for: first, targetSize: targetSize) {
+            latestThumbnail = cached
+            return
+        }
+
+        let expectedId = first.id
+        let expectedRev = first.revision
+        requestThumbnail(for: first, targetSize: targetSize) { [weak self] image in
+            guard let self,
+                  self.items.first?.id == expectedId,
+                  self.items.first?.revision == expectedRev,
+                  let image else { return }
+            self.latestThumbnail = image
+        }
+    }
+
+    // MARK: - Save, Overwrite & Delete in PPV-Photo Album
+
     func saveToPhotosLibrary(jpegDataList: [Data]) async -> Bool {
         guard !jpegDataList.isEmpty else { return false }
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        authorizationStatus = status
         guard status == .authorized || status == .limited else { return false }
 
         let album = await fetchOrCreateAlbum(named: Self.photosAlbumName)
 
-        return await withCheckedContinuation { continuation in
+        let ok: Bool = await withCheckedContinuation { continuation in
             PHPhotoLibrary.shared().performChanges({
                 var placeholders: [PHObjectPlaceholder] = []
                 for data in jpegDataList {
@@ -210,21 +230,153 @@ final class GalleryStore: ObservableObject {
                 continuation.resume(returning: success)
             }
         }
+
+        if ok {
+            refreshAlbum()
+        }
+        return ok
     }
 
-    func prepareShareURLs(for targetItems: [GalleryItem]) -> [URL] {
+    func deleteAssets(_ targetPhotos: [AlbumPhoto]) async -> Bool {
+        guard !targetPhotos.isEmpty else { return false }
+        let assets = targetPhotos.map(\.asset)
+        let ok: Bool = await withCheckedContinuation { continuation in
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.deleteAssets(assets as NSArray)
+            }) { success, _ in
+                continuation.resume(returning: success)
+            }
+        }
+        if ok {
+            for photo in targetPhotos {
+                purgeCache(for: photo.id)
+            }
+            refreshAlbum()
+        }
+        return ok
+    }
+
+    /// Lưu đè ảnh đã chỉnh sửa trực tiếp lên ảnh gốc (`PHAsset`) trong album PPV-Photo.
+    func overwriteAsset(_ photo: AlbumPhoto, with editedImage: UIImage) async -> Bool {
+        let normalized = editedImage.normalizedUp()
+        guard let jpegData = normalized.jpegData(compressionQuality: 0.95) else {
+            return false
+        }
+
+        let input: PHContentEditingInput? = await withCheckedContinuation { continuation in
+            let options = PHContentEditingInputRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.canHandleAdjustmentData = { _ in true }
+            photo.asset.requestContentEditingInput(with: options) { editingInput, _ in
+                continuation.resume(returning: editingInput)
+            }
+        }
+
+        guard let input else { return false }
+
+        let output = PHContentEditingOutput(contentEditingInput: input)
+        do {
+            try jpegData.write(to: output.renderedContentURL, options: .atomic)
+        } catch {
+            return false
+        }
+
+        let payload = Data("ppv_markup_\(Int(Date().timeIntervalSince1970))".utf8)
+        output.adjustmentData = PHAdjustmentData(
+            formatIdentifier: "vn.picoplay.ppvphoto.markup",
+            formatVersion: "1.0",
+            data: payload
+        )
+
+        let ok: Bool = await withCheckedContinuation { continuation in
+            PHPhotoLibrary.shared().performChanges({
+                let request = PHAssetChangeRequest(for: photo.asset)
+                request.contentEditingOutput = output
+            }) { success, _ in
+                continuation.resume(returning: success)
+            }
+        }
+
+        if ok {
+            revisionMap[photo.id, default: 0] += 1
+            purgeCache(for: photo.id)
+            refreshAlbum()
+        }
+        return ok
+    }
+
+    private func purgeCache(for assetId: String) {
+        let prefix = "\(assetId)_"
+        thumbnailCache = thumbnailCache.filter { !$0.key.hasPrefix(prefix) }
+    }
+
+    // MARK: - Share Helpers
+
+    func prepareShareURLs(for targetPhotos: [AlbumPhoto]) async -> [URL] {
+        var dataList: [(Data, Date)] = []
+        for photo in targetPhotos {
+            if let image = await loadFullImage(for: photo.asset),
+               let data = image.jpegData(compressionQuality: 0.95) {
+                dataList.append((data, photo.creationDate))
+            }
+        }
+        return writeShareFiles(dataList)
+    }
+
+    func prepareShareURLs(from jpegDataList: [Data]) -> [URL] {
+        let now = Date()
+        return writeShareFiles(jpegDataList.map { ($0, now) })
+    }
+
+    private func writeShareFiles(_ items: [(Data, Date)]) -> [URL] {
         let tmpDir = fileManager.temporaryDirectory.appendingPathComponent("PPVShare", isDirectory: true)
         try? fileManager.removeItem(at: tmpDir)
         try? fileManager.createDirectory(at: tmpDir, withIntermediateDirectories: true)
 
         var urls: [URL] = []
-        for item in targetItems {
-            guard let data = loadData(for: item) else { continue }
-            let dest = tmpDir.appendingPathComponent(item.downloadFileName)
+        for (data, date) in items {
+            let fileName = makeFileName(for: date)
+            let dest = tmpDir.appendingPathComponent(fileName)
             if (try? data.write(to: dest, options: .atomic)) != nil {
                 urls.append(dest)
             }
         }
         return urls
+    }
+
+    private func makeFileName(for date: Date) -> String {
+        let cal = Calendar.current
+        let mm = String(format: "%02d", cal.component(.month, from: date))
+        let dd = String(format: "%02d", cal.component(.day, from: date))
+        let yy = String(format: "%02d", cal.component(.year, from: date) % 100)
+        let n = nextImageNumber(for: date)
+        return "img_\(n)_\(mm)_\(dd)_\(yy).jpg"
+    }
+
+    private func nextImageNumber(for date: Date) -> Int {
+        let cal = Calendar.current
+        let todayKey = String(
+            format: "%04d-%02d-%02d",
+            cal.component(.year, from: date),
+            cal.component(.month, from: date),
+            cal.component(.day, from: date)
+        )
+        let defaults = UserDefaults.standard
+        var n = 0
+        if defaults.string(forKey: counterDateKey) == todayKey {
+            n = defaults.integer(forKey: counterNumKey)
+        }
+        n += 1
+        defaults.set(todayKey, forKey: counterDateKey)
+        defaults.set(n, forKey: counterNumKey)
+        return n
+    }
+}
+
+extension GalleryStore: PHPhotoLibraryChangeObserver {
+    nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
+        Task { @MainActor [weak self] in
+            self?.refreshAlbum()
+        }
     }
 }
