@@ -27,7 +27,7 @@ struct PreviewModalView: View {
                 .padding(14)
                 .background(
                     RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .fill(Color(hex: 0x18181B, opacity: 0.96))
+                        .fill(Color.black)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 20, style: .continuous)

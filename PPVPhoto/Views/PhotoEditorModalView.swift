@@ -5,6 +5,7 @@ enum EditorTool: String, CaseIterable, Identifiable {
     case freehand
     case ellipse
     case rectangle
+    case number
     case text
 
     var id: String { rawValue }
@@ -14,6 +15,7 @@ enum EditorTool: String, CaseIterable, Identifiable {
         case .freehand: return "Vẽ tay"
         case .ellipse: return "Khoanh tròn"
         case .rectangle: return "Chữ nhật"
+        case .number: return "Đánh số"
         case .text: return "Chữ"
         }
     }
@@ -23,6 +25,7 @@ enum EditorTool: String, CaseIterable, Identifiable {
         case .freehand: return "scribble.variable"
         case .ellipse: return "circle"
         case .rectangle: return "rectangle"
+        case .number: return "number.circle"
         case .text: return "textformat"
         }
     }
@@ -47,6 +50,7 @@ enum PhotoAnnotation: Identifiable, Equatable {
     case freehand(id: UUID, points: [CGPoint], colorHex: UInt32, lineWidthRatio: CGFloat)
     case ellipse(id: UUID, rect: CGRect, colorHex: UInt32, lineWidthRatio: CGFloat)
     case rectangle(id: UUID, rect: CGRect, colorHex: UInt32, lineWidthRatio: CGFloat)
+    case number(id: UUID, value: Int, center: CGPoint, colorHex: UInt32, sizeRatio: CGFloat)
     case text(id: UUID, value: String, center: CGPoint, colorHex: UInt32, fontSizeRatio: CGFloat)
 
     var id: UUID {
@@ -54,23 +58,43 @@ enum PhotoAnnotation: Identifiable, Equatable {
         case .freehand(let id, _, _, _): return id
         case .ellipse(let id, _, _, _): return id
         case .rectangle(let id, _, _, _): return id
+        case .number(let id, _, _, _, _): return id
         case .text(let id, _, _, _, _): return id
         }
     }
 }
 
-/// Màn hình chỉnh sửa ảnh: mặc định Vẽ tay tự nắn nét mềm như bút mực, hỗ trợ Khoanh tròn,
-/// Chữ nhật, Chữ (kéo vị trí + chụm/tách 2 ngón hoặc thanh kéo để chỉnh cỡ), lưu đè ảnh gốc khi bấm Xong.
+private func isLightColorHex(_ hex: UInt32) -> Bool {
+    let r = Double((hex >> 16) & 0xFF) / 255.0
+    let g = Double((hex >> 8) & 0xFF) / 255.0
+    let b = Double(hex & 0xFF) / 255.0
+    return (0.299 * r + 0.587 * g + 0.114 * b) > 0.68
+}
+
+private func isVeryDarkColorHex(_ hex: UInt32) -> Bool {
+    let r = Double((hex >> 16) & 0xFF) / 255.0
+    let g = Double((hex >> 8) & 0xFF) / 255.0
+    let b = Double(hex & 0xFF) / 255.0
+    return (0.299 * r + 0.587 * g + 0.114 * b) < 0.18
+}
+
+/// Màn hình chỉnh sửa ảnh: Vẽ tay tự nắn nét mềm, Khoanh tròn, Chữ nhật, Đánh số tự động (1, 2, 3...),
+/// Chữ nhập trực tiếp trên ảnh cực mượt, bảng màu có thêm màu tuỳ chọn tự lưu cho lần sau.
 struct PhotoEditorModalView: View {
     let photo: AlbumPhoto
     @ObservedObject var galleryStore: GalleryStore
     let onClose: () -> Void
     let onSaved: (Bool) -> Void
 
+    private static let customColorsKey = "ppv_editor_custom_colors_v1"
+    private static let maxCustomColors = 8
+
     private static let minLineRatio: CGFloat = 0.003
     private static let maxLineRatio: CGFloat = 0.018
     private static let minFontRatio: CGFloat = 0.024
     private static let maxFontRatio: CGFloat = 0.120
+    private static let minBadgeRatio: CGFloat = 0.044
+    private static let maxBadgeRatio: CGFloat = 0.124
 
     @State private var baseImage: UIImage? = nil
     @State private var isLoadingImage: Bool = true
@@ -78,6 +102,10 @@ struct PhotoEditorModalView: View {
 
     @State private var selectedTool: EditorTool = .freehand
     @State private var selectedColorHex: UInt32 = 0xEF4444
+    @State private var customColors: [UInt32] = PhotoEditorModalView.loadCustomColors()
+    @State private var customPickerColor: Color = Color(hex: 0xA855F7)
+    @State private var activeCustomColorSlot: Int? = nil
+
     /// Giá trị thanh kéo kích cỡ liên tục (0.0 ... 1.0)
     @State private var sizeSliderValue: CGFloat = 0.35
 
@@ -85,18 +113,21 @@ struct PhotoEditorModalView: View {
     @State private var redoStack: [PhotoAnnotation] = []
     @State private var draftAnnotation: PhotoAnnotation? = nil
 
-    // Selected & interactive text annotation
+    // Interactive selection & dragging (Text & Number badges)
     @State private var selectedTextId: UUID? = nil
-    @State private var draggingTextId: UUID? = nil
-    @State private var dragTextOrigin: CGPoint = .zero
-    @State private var pinchStartFontRatio: CGFloat? = nil
+    @State private var selectedNumberId: UUID? = nil
+    @State private var draggingItemId: UUID? = nil
+    @State private var dragItemOrigin: CGPoint = .zero
+    @State private var pinchStartRatio: CGFloat? = nil
 
-    // Text editor popup
-    @State private var textComposerOpen: Bool = false
+    // Smooth inline text editing directly over the canvas
+    @State private var isInlineTextEditing: Bool = false
     @State private var editingTextId: UUID? = nil
     @State private var textDraft: String = ""
-    @State private var pendingTextCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    @State private var pendingTextCenter: CGPoint = CGPoint(x: 0.5, y: 0.46)
     @FocusState private var textFieldFocused: Bool
+
+    private let numberHaptic = UIImpactFeedbackGenerator(style: .light)
 
     private var currentLineWidthRatio: CGFloat {
         Self.minLineRatio + sizeSliderValue * (Self.maxLineRatio - Self.minLineRatio)
@@ -106,9 +137,21 @@ struct PhotoEditorModalView: View {
         Self.minFontRatio + sizeSliderValue * (Self.maxFontRatio - Self.minFontRatio)
     }
 
+    private var currentBadgeSizeRatio: CGFloat {
+        Self.minBadgeRatio + sizeSliderValue * (Self.maxBadgeRatio - Self.minBadgeRatio)
+    }
+
+    private var nextBadgeNumber: Int {
+        let maxNum = annotations.compactMap { item -> Int? in
+            if case .number(_, let num, _, _, _) = item { return num }
+            return nil
+        }.max() ?? 0
+        return maxNum + 1
+    }
+
     var body: some View {
         ZStack {
-            Color(hex: 0x0B0B0D)
+            Color.black
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
@@ -118,9 +161,10 @@ struct PhotoEditorModalView: View {
                 Divider().background(Color.white.opacity(0.08))
                 bottomToolbar
             }
+            .ignoresSafeArea(.keyboard, edges: .bottom)
 
-            if textComposerOpen {
-                textComposerOverlay
+            if isInlineTextEditing {
+                inlineTextEditorOverlay
                     .transition(.opacity)
                     .zIndex(30)
             }
@@ -129,6 +173,10 @@ struct PhotoEditorModalView: View {
             isLoadingImage = true
             baseImage = await galleryStore.loadFullImage(for: photo.asset)
             isLoadingImage = false
+            numberHaptic.prepare()
+        }
+        .onChange(of: customPickerColor) { newColor in
+            handleCustomColorPicked(newColor)
         }
     }
 
@@ -184,6 +232,7 @@ struct PhotoEditorModalView: View {
                         annotations.removeAll()
                         redoStack.removeAll()
                         selectedTextId = nil
+                        selectedNumberId = nil
                     } label: {
                         Image(systemName: "trash")
                             .font(.system(size: 13.5, weight: .semibold))
@@ -223,7 +272,7 @@ struct PhotoEditorModalView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(Color(hex: 0x121215))
+        .background(Color.black)
     }
 
     // MARK: - Canvas Area
@@ -231,7 +280,7 @@ struct PhotoEditorModalView: View {
     private var canvasArea: some View {
         GeometryReader { geo in
             ZStack {
-                Color(hex: 0x0B0B0D)
+                Color.black
 
                 if isLoadingImage {
                     ProgressView()
@@ -258,66 +307,173 @@ struct PhotoEditorModalView: View {
                         .frame(width: frame.width, height: frame.height)
                         .allowsHitTesting(false)
 
+                        // Drawing / Number-tap / Text-tap gesture receiver
                         Color.clear
                             .contentShape(Rectangle())
                             .frame(width: frame.width, height: frame.height)
                             .gesture(drawingGesture(in: frame.size))
 
+                        // Interactive Number Badges
+                        ForEach(numberAnnotations) { item in
+                            if case .number(let id, let num, let center, let hex, let sizeRatio) = item {
+                                let isSelected = (selectedNumberId == id)
+                                let diameter = max(22, minSide * sizeRatio)
+                                let digitColor: Color = isLightColorHex(hex) ? Color(hex: 0x111111) : .white
+                                let ringColor: Color = isLightColorHex(hex) ? Color.black.opacity(0.45) : Color.white.opacity(0.92)
+                                let fontSize = diameter * (num >= 100 ? 0.40 : (num >= 10 ? 0.48 : 0.56))
+
+                                ZStack(alignment: .topTrailing) {
+                                    ZStack {
+                                        Circle()
+                                            .fill(Color(hex: hex))
+                                            .frame(width: diameter, height: diameter)
+                                            .overlay(
+                                                Circle()
+                                                    .stroke(ringColor, lineWidth: max(1.5, diameter * 0.08))
+                                            )
+                                            .shadow(color: .black.opacity(0.55), radius: max(2, diameter * 0.14), x: 0, y: max(1, diameter * 0.05))
+
+                                        Text("\(num)")
+                                            .font(.system(size: fontSize, weight: .bold, design: .rounded))
+                                            .foregroundColor(digitColor)
+                                            .minimumScaleFactor(0.6)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(4)
+                                    .overlay(
+                                        Circle()
+                                            .stroke(isSelected ? Color(hex: 0x38BDF8) : Color.clear, lineWidth: 2)
+                                    )
+
+                                    if isSelected {
+                                        Button {
+                                            deleteAnnotation(id: id)
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 9, weight: .heavy))
+                                                .foregroundColor(.white)
+                                                .frame(width: 19, height: 19)
+                                                .background(Color(hex: 0xEF4444))
+                                                .overlay(Circle().stroke(Color.white, lineWidth: 1))
+                                                .clipShape(Circle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .offset(x: 5, y: -5)
+                                    }
+                                }
+                                .position(
+                                    x: center.x * frame.width,
+                                    y: center.y * frame.height
+                                )
+                                .allowsHitTesting(selectedTool == .number)
+                                .onTapGesture {
+                                    if isSelected {
+                                        selectedNumberId = nil
+                                    } else {
+                                        selectNumberAnnotation(id: id, colorHex: hex, sizeRatio: sizeRatio)
+                                    }
+                                }
+                                .gesture(
+                                    DragGesture(minimumDistance: 3)
+                                        .onChanged { valueDrag in
+                                            if draggingItemId != id {
+                                                draggingItemId = id
+                                                dragItemOrigin = center
+                                                selectNumberAnnotation(id: id, colorHex: hex, sizeRatio: sizeRatio)
+                                            }
+                                            let dx = valueDrag.translation.width / max(1, frame.width)
+                                            let dy = valueDrag.translation.height / max(1, frame.height)
+                                            let newCenter = CGPoint(
+                                                x: min(max(dragItemOrigin.x + dx, 0.04), 0.96),
+                                                y: min(max(dragItemOrigin.y + dy, 0.04), 0.96)
+                                            )
+                                            updateNumberCenter(id: id, newCenter: newCenter)
+                                        }
+                                        .onEnded { _ in
+                                            draggingItemId = nil
+                                        }
+                                )
+                            }
+                        }
+
+                        // Interactive Text Annotations
                         ForEach(textAnnotations) { item in
                             if case .text(let id, let value, let center, let hex, let fontRatio) = item {
-                                let isSelected = (selectedTextId == id)
+                                let isBeingEdited = isInlineTextEditing && editingTextId == id
+                                let isSelected = (selectedTextId == id) && !isBeingEdited
                                 let fontSize = max(12, minSide * fontRatio)
-                                Text(value)
-                                    .font(.system(size: fontSize, weight: .bold))
-                                    .foregroundColor(Color(hex: hex))
-                                    .multilineTextAlignment(.center)
-                                    .shadow(color: .black.opacity(0.85), radius: max(2, fontSize * 0.14), x: 0, y: 1)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .stroke(
-                                                isSelected ? Color(hex: 0x38BDF8) : (selectedTool == .text ? Color.white.opacity(0.35) : Color.clear),
-                                                style: StrokeStyle(lineWidth: isSelected ? 1.5 : 1, dash: isSelected ? [] : [4, 3])
-                                            )
-                                    )
-                                    .position(
-                                        x: center.x * frame.width,
-                                        y: center.y * frame.height
-                                    )
-                                    .onTapGesture {
-                                        if isSelected {
-                                            openTextEditor(existingId: id, currentText: value, center: center, colorHex: hex)
-                                        } else {
-                                            selectTextAnnotation(id: id, colorHex: hex, fontRatio: fontRatio)
-                                        }
-                                    }
-                                    .gesture(
-                                        DragGesture(minimumDistance: 3)
-                                            .onChanged { valueDrag in
-                                                if draggingTextId != id {
-                                                    draggingTextId = id
-                                                    dragTextOrigin = center
-                                                    selectTextAnnotation(id: id, colorHex: hex, fontRatio: fontRatio)
-                                                }
-                                                let dx = valueDrag.translation.width / max(1, frame.width)
-                                                let dy = valueDrag.translation.height / max(1, frame.height)
-                                                let newCenter = CGPoint(
-                                                    x: min(max(dragTextOrigin.x + dx, 0.05), 0.95),
-                                                    y: min(max(dragTextOrigin.y + dy, 0.05), 0.95)
+
+                                ZStack(alignment: .topTrailing) {
+                                    Text(value)
+                                        .font(.system(size: fontSize, weight: .bold))
+                                        .foregroundColor(Color(hex: hex))
+                                        .multilineTextAlignment(.center)
+                                        .shadow(color: .black.opacity(0.85), radius: max(2, fontSize * 0.14), x: 0, y: 1)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .stroke(
+                                                    isSelected ? Color(hex: 0x38BDF8) : Color.clear,
+                                                    lineWidth: 1.5
                                                 )
-                                                updateTextCenter(id: id, newCenter: newCenter)
+                                        )
+
+                                    if isSelected {
+                                        Button {
+                                            deleteAnnotation(id: id)
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 9.5, weight: .heavy))
+                                                .foregroundColor(.white)
+                                                .frame(width: 20, height: 20)
+                                                .background(Color(hex: 0xEF4444))
+                                                .overlay(Circle().stroke(Color.white, lineWidth: 1))
+                                                .clipShape(Circle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .offset(x: 7, y: -7)
+                                    }
+                                }
+                                .opacity(isBeingEdited ? 0 : 1)
+                                .position(
+                                    x: center.x * frame.width,
+                                    y: center.y * frame.height
+                                )
+                                .allowsHitTesting(selectedTool == .text)
+                                .onTapGesture {
+                                    if isSelected {
+                                        openInlineTextEditor(existingId: id, currentText: value, center: center, colorHex: hex, fontRatio: fontRatio)
+                                    } else {
+                                        selectTextAnnotation(id: id, colorHex: hex, fontRatio: fontRatio)
+                                    }
+                                }
+                                .gesture(
+                                    DragGesture(minimumDistance: 3)
+                                        .onChanged { valueDrag in
+                                            if draggingItemId != id {
+                                                draggingItemId = id
+                                                dragItemOrigin = center
+                                                selectTextAnnotation(id: id, colorHex: hex, fontRatio: fontRatio)
                                             }
-                                            .onEnded { _ in
-                                                draggingTextId = nil
-                                            }
-                                    )
+                                            let dx = valueDrag.translation.width / max(1, frame.width)
+                                            let dy = valueDrag.translation.height / max(1, frame.height)
+                                            let newCenter = CGPoint(
+                                                x: min(max(dragItemOrigin.x + dx, 0.05), 0.95),
+                                                y: min(max(dragItemOrigin.y + dy, 0.05), 0.95)
+                                            )
+                                            updateTextCenter(id: id, newCenter: newCenter)
+                                        }
+                                        .onEnded { _ in
+                                            draggingItemId = nil
+                                        }
+                                )
                             }
                         }
                     }
                     .frame(width: frame.width, height: frame.height)
                     .clipped()
-                    .simultaneousGesture(textPinchGesture)
+                    .simultaneousGesture(annotationPinchGesture)
                     .position(x: geo.size.width / 2, y: geo.size.height / 2)
                 } else {
                     Text("Không thể tải ảnh")
@@ -331,11 +487,22 @@ struct PhotoEditorModalView: View {
         .padding(.horizontal, 10)
     }
 
-    /// Chụm/tách 2 ngón trên vùng ảnh để phóng to / thu nhỏ chữ đang chọn.
-    private var textPinchGesture: some Gesture {
+    /// Chụm/tách 2 ngón trên vùng ảnh để phóng to / thu nhỏ chữ hoặc số đang chọn.
+    private var annotationPinchGesture: some Gesture {
         MagnificationGesture()
             .onChanged { scale in
-                guard let id = selectedTextId ?? textAnnotations.last?.id,
+                if let numId = selectedNumberId,
+                   let idx = annotations.firstIndex(where: { $0.id == numId }),
+                   case .number(_, let num, let center, let hex, let currentRatio) = annotations[idx] {
+                    if pinchStartRatio == nil { pinchStartRatio = currentRatio }
+                    let base = pinchStartRatio ?? currentRatio
+                    let clamped = min(max(base * scale, Self.minBadgeRatio), Self.maxBadgeRatio)
+                    annotations[idx] = .number(id: numId, value: num, center: center, colorHex: hex, sizeRatio: clamped)
+                    sizeSliderValue = (clamped - Self.minBadgeRatio) / (Self.maxBadgeRatio - Self.minBadgeRatio)
+                    return
+                }
+
+                guard let id = selectedTextId ?? (selectedTool == .text ? textAnnotations.last?.id : nil),
                       let idx = annotations.firstIndex(where: { $0.id == id }),
                       case .text(_, let value, let center, let hex, let currentRatio) = annotations[idx] else {
                     return
@@ -343,16 +510,16 @@ struct PhotoEditorModalView: View {
                 if selectedTextId == nil {
                     selectedTextId = id
                 }
-                if pinchStartFontRatio == nil {
-                    pinchStartFontRatio = currentRatio
+                if pinchStartRatio == nil {
+                    pinchStartRatio = currentRatio
                 }
-                let base = pinchStartFontRatio ?? currentRatio
+                let base = pinchStartRatio ?? currentRatio
                 let clamped = min(max(base * scale, Self.minFontRatio), Self.maxFontRatio)
                 annotations[idx] = .text(id: id, value: value, center: center, colorHex: hex, fontSizeRatio: clamped)
                 sizeSliderValue = (clamped - Self.minFontRatio) / (Self.maxFontRatio - Self.minFontRatio)
             }
             .onEnded { _ in
-                pinchStartFontRatio = nil
+                pinchStartRatio = nil
             }
     }
 
@@ -360,41 +527,60 @@ struct PhotoEditorModalView: View {
 
     private var bottomToolbar: some View {
         VStack(spacing: 10) {
-            // Row 1: Continuous size slider (nét bút hoặc cỡ chữ)
+            // Row 1: Continuous size slider (nét bút / cỡ số / cỡ chữ)
             HStack(spacing: 12) {
                 if selectedTool == .text || selectedTextId != nil {
                     Text("Aa")
                         .font(.system(size: 11 + sizeSliderValue * 8, weight: .bold))
-                        .foregroundColor(Color(hex: selectedColorHex == 0x18181B ? 0xFFFFFF : selectedColorHex))
-                        .frame(width: 26, height: 22)
+                        .foregroundColor(isVeryDarkColorHex(selectedColorHex) ? .white : Color(hex: selectedColorHex))
+                        .frame(width: 28, height: 24)
+                } else if selectedTool == .number || selectedNumberId != nil {
+                    let previewSize: CGFloat = 16 + sizeSliderValue * 10
+                    ZStack {
+                        Circle()
+                            .fill(Color(hex: selectedColorHex))
+                            .frame(width: previewSize, height: previewSize)
+                            .overlay(
+                                Circle()
+                                    .stroke(isLightColorHex(selectedColorHex) ? Color.black.opacity(0.4) : Color.white.opacity(0.85), lineWidth: 1)
+                            )
+                        Text("\(nextBadgeNumber)")
+                            .font(.system(size: previewSize * 0.55, weight: .bold, design: .rounded))
+                            .foregroundColor(isLightColorHex(selectedColorHex) ? Color(hex: 0x111111) : .white)
+                    }
+                    .frame(width: 28, height: 24)
                 } else {
                     Circle()
-                        .fill(Color(hex: selectedColorHex == 0x18181B ? 0xFFFFFF : selectedColorHex))
+                        .fill(isVeryDarkColorHex(selectedColorHex) ? .white : Color(hex: selectedColorHex))
                         .frame(width: 4 + sizeSliderValue * 14, height: 4 + sizeSliderValue * 14)
-                        .frame(width: 26, height: 22)
+                        .frame(width: 28, height: 24)
                 }
 
                 Slider(value: $sizeSliderValue, in: 0...1)
                     .tint(.white)
                     .onChange(of: sizeSliderValue) { newVal in
-                        guard let selId = selectedTextId,
-                              let idx = annotations.firstIndex(where: { $0.id == selId }),
-                              case .text(_, let value, let center, let hex, _) = annotations[idx] else {
-                            return
+                        if let selId = selectedTextId,
+                           let idx = annotations.firstIndex(where: { $0.id == selId }),
+                           case .text(_, let value, let center, let hex, _) = annotations[idx] {
+                            let newRatio = Self.minFontRatio + newVal * (Self.maxFontRatio - Self.minFontRatio)
+                            annotations[idx] = .text(id: selId, value: value, center: center, colorHex: hex, fontSizeRatio: newRatio)
+                        } else if let numId = selectedNumberId,
+                                  let idx = annotations.firstIndex(where: { $0.id == numId }),
+                                  case .number(_, let num, let center, let hex, _) = annotations[idx] {
+                            let newRatio = Self.minBadgeRatio + newVal * (Self.maxBadgeRatio - Self.minBadgeRatio)
+                            annotations[idx] = .number(id: numId, value: num, center: center, colorHex: hex, sizeRatio: newRatio)
                         }
-                        let newRatio = Self.minFontRatio + newVal * (Self.maxFontRatio - Self.minFontRatio)
-                        annotations[idx] = .text(id: selId, value: value, center: center, colorHex: hex, fontSizeRatio: newRatio)
                     }
 
                 if selectedTextId != nil {
                     Button {
                         if let selId = selectedTextId,
                            let item = annotations.first(where: { $0.id == selId }),
-                           case .text(_, let val, let center, let hex, _) = item {
-                            openTextEditor(existingId: selId, currentText: val, center: center, colorHex: hex)
+                           case .text(_, let val, let center, let hex, let ratio) = item {
+                            openInlineTextEditor(existingId: selId, currentText: val, center: center, colorHex: hex, fontRatio: ratio)
                         }
                     } label: {
-                        Text("Sửa chữ")
+                        Text("Sửa")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(.white)
                             .padding(.horizontal, 10)
@@ -407,62 +593,27 @@ struct PhotoEditorModalView: View {
             }
             .padding(.horizontal, 16)
 
-            // Row 2: Color swatches
-            HStack(spacing: 14) {
-                ForEach(editorColorPalette) { option in
-                    let active = selectedColorHex == option.hex
-                    Button {
-                        selectedColorHex = option.hex
-                        if let selId = selectedTextId,
-                           let idx = annotations.firstIndex(where: { $0.id == selId }),
-                           case .text(_, let val, let center, _, let ratio) = annotations[idx] {
-                            annotations[idx] = .text(id: selId, value: val, center: center, colorHex: option.hex, fontSizeRatio: ratio)
-                        }
-                    } label: {
-                        Circle()
-                            .fill(option.color)
-                            .frame(width: 26, height: 26)
-                            .overlay(
-                                Circle()
-                                    .stroke(
-                                        option.hex == 0x18181B ? Color.white.opacity(0.45) : Color.clear,
-                                        lineWidth: 1
-                                    )
-                            )
-                            .overlay(
-                                Circle()
-                                    .stroke(Color.white, lineWidth: active ? 2.5 : 0)
-                                    .padding(-3)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
+            // Row 2: Color swatches + Saved custom colors + Native ColorPicker
+            colorPaletteBar
 
-            // Row 3: Tool selector
-            HStack(spacing: 8) {
+            // Row 3: 5 Tool selector buttons
+            HStack(spacing: 6) {
                 ForEach(EditorTool.allCases) { tool in
                     let active = selectedTool == tool
                     Button {
-                        if tool == .text && selectedTool == .text {
-                            openTextEditor(existingId: nil, currentText: "", center: CGPoint(x: 0.5, y: 0.5), colorHex: selectedColorHex)
-                        } else {
-                            selectedTool = tool
-                            if tool != .text {
-                                selectedTextId = nil
-                            }
-                        }
+                        handleToolTap(tool)
                     } label: {
-                        VStack(spacing: 5) {
+                        VStack(spacing: 4) {
                             Image(systemName: tool.systemImage)
-                                .font(.system(size: 17, weight: active ? .bold : .medium))
+                                .font(.system(size: 16.5, weight: active ? .bold : .medium))
                             Text(tool.label)
-                                .font(.system(size: 11, weight: active ? .bold : .medium))
+                                .font(.system(size: 10.5, weight: active ? .bold : .medium))
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
                         .foregroundColor(active ? .white : .white.opacity(0.62))
                         .frame(maxWidth: .infinity)
-                        .frame(height: 50)
+                        .frame(height: 48)
                         .background(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .fill(active ? Color.white.opacity(0.14) : Color.white.opacity(0.04))
@@ -475,91 +626,296 @@ struct PhotoEditorModalView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
         }
         .padding(.top, 10)
         .padding(.bottom, 14)
-        .background(Color(hex: 0x121215))
+        .background(Color.black)
     }
 
-    // MARK: - Text Composer Overlay
+    // MARK: - Color Palette Bar (Mặc định + Màu tuỳ chọn đã lưu + Bộ chọn màu)
 
-    private var textComposerOverlay: some View {
+    private var colorPaletteBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 12) {
+                // Default colors
+                ForEach(editorColorPalette) { option in
+                    colorSwatchButton(hex: option.hex, isCustom: false)
+                }
+
+                // Saved custom colors (nhấn giữ để xoá)
+                if !customColors.isEmpty {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.18))
+                        .frame(width: 1, height: 18)
+
+                    ForEach(customColors, id: \.self) { hex in
+                        colorSwatchButton(hex: hex, isCustom: true)
+                    }
+                }
+
+                // Native iOS ColorPicker (chọn màu tuỳ chọn & tự lưu cho lần sau)
+                ColorPicker("", selection: $customPickerColor, supportsOpacity: false)
+                    .labelsHidden()
+                    .scaleEffect(0.95)
+                    .frame(width: 28, height: 28)
+                    .accessibilityLabel("Chọn màu tuỳ chọn")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
+        }
+    }
+
+    @ViewBuilder
+    private func colorSwatchButton(hex: UInt32, isCustom: Bool) -> some View {
+        let active = selectedColorHex == hex
+        let needsOutline = isVeryDarkColorHex(hex)
+
+        let button = Button {
+            activeCustomColorSlot = nil
+            applySelectedColor(hex)
+        } label: {
+            Circle()
+                .fill(Color(hex: hex))
+                .frame(width: 26, height: 26)
+                .overlay(
+                    Circle()
+                        .stroke(needsOutline ? Color.white.opacity(0.45) : Color.clear, lineWidth: 1)
+                )
+                .overlay(
+                    Circle()
+                        .stroke(Color.white, lineWidth: active ? 2.5 : 0)
+                        .padding(-3)
+                )
+        }
+        .buttonStyle(.plain)
+
+        if isCustom {
+            button.contextMenu {
+                Button(role: .destructive) {
+                    removeCustomColor(hex)
+                } label: {
+                    Label("Xoá màu này", systemImage: "trash")
+                }
+            }
+        } else {
+            button
+        }
+    }
+
+    // MARK: - Smooth Inline Text Editor Overlay (không popup hộp thoại rườm rà)
+
+    private var inlineTextEditorOverlay: some View {
         ZStack {
-            Color.black.opacity(0.65)
+            // Chạm vùng trống bên ngoài để hoàn tất ngay lập tức
+            Color.black.opacity(0.38)
                 .ignoresSafeArea()
-                .onTapGesture { dismissTextComposer() }
+                .onTapGesture {
+                    commitInlineText()
+                }
 
-            VStack(spacing: 14) {
+            VStack(spacing: 0) {
+                // Header siêu gọn: Huỷ / Xoá (nếu đang sửa) và Xong
                 HStack {
-                    Text(editingTextId == nil ? "Thêm chữ lên ảnh" : "Chỉnh sửa chữ")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(.white)
+                    Button {
+                        cancelInlineText()
+                    } label: {
+                        Text("Huỷ")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(.white.opacity(0.9))
+                            .padding(.horizontal, 10)
+                            .frame(height: 34)
+                    }
+                    .buttonStyle(.plain)
+
                     Spacer()
+
                     if let existingId = editingTextId {
                         Button {
-                            annotations.removeAll { $0.id == existingId }
-                            if selectedTextId == existingId { selectedTextId = nil }
-                            dismissTextComposer()
+                            deleteAnnotation(id: existingId)
+                            cancelInlineText()
                         } label: {
-                            Label("Xoá", systemImage: "trash")
-                                .font(.system(size: 13, weight: .semibold))
+                            Image(systemName: "trash")
+                                .font(.system(size: 14, weight: .semibold))
                                 .foregroundColor(Color(hex: 0xFCA5A5))
+                                .frame(width: 34, height: 34)
+                                .background(Color(hex: 0xEF4444, opacity: 0.22))
+                                .clipShape(Circle())
                         }
                         .buttonStyle(.plain)
                     }
-                }
 
-                TextField("Nhập nội dung...", text: $textDraft, axis: .vertical)
-                    .lineLimit(1...4)
-                    .font(.system(size: 17, weight: .bold))
+                    Button {
+                        commitInlineText()
+                    } label: {
+                        Text("Xong")
+                            .font(.system(size: 14.5, weight: .bold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 16)
+                            .frame(height: 34)
+                            .background(Color.white)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+
+                Spacer()
+
+                // Nhập trực tiếp bằng đúng cỡ chữ, màu chữ và bóng như trên ảnh
+                let liveFontSize: CGFloat = 18 + sizeSliderValue * 22
+                TextField("Nhập chữ...", text: $textDraft, axis: .vertical)
+                    .lineLimit(1...5)
+                    .multilineTextAlignment(.center)
+                    .font(.system(size: liveFontSize, weight: .bold))
                     .foregroundColor(Color(hex: selectedColorHex))
-                    .padding(12)
-                    .background(selectedColorHex == 0x18181B ? Color.white.opacity(0.92) : Color.white.opacity(0.08))
-                    .overlay(
+                    .tint(isVeryDarkColorHex(selectedColorHex) ? Color(hex: 0x111111) : Color(hex: selectedColorHex))
+                    .shadow(color: isVeryDarkColorHex(selectedColorHex) ? .clear : .black.opacity(0.85), radius: 4, x: 0, y: 1)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                            .fill(isVeryDarkColorHex(selectedColorHex) ? Color.white.opacity(0.88) : Color.clear)
                     )
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(.horizontal, 20)
                     .focused($textFieldFocused)
 
-                HStack(spacing: 10) {
-                    Button {
-                        dismissTextComposer()
-                    } label: {
-                        Text("Huỷ")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.85))
-                            .frame(maxWidth: .infinity, minHeight: 42)
-                            .background(Color.white.opacity(0.1))
-                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
+                Spacer()
 
-                    Button {
-                        confirmTextComposer()
-                    } label: {
-                        Text("Áp dụng")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(.black)
-                            .frame(maxWidth: .infinity, minHeight: 42)
-                            .background(Color.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                // Thanh đổi cỡ chữ + bảng màu gắn ngay phía trên bàn phím
+                VStack(spacing: 8) {
+                    HStack(spacing: 10) {
+                        Text("Aa")
+                            .font(.system(size: 12 + sizeSliderValue * 6, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 26)
+                        Slider(value: $sizeSliderValue, in: 0...1)
+                            .tint(.white)
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 16)
+
+                    colorPaletteBar
+                }
+                .padding(.vertical, 10)
+                .background(Color.black.opacity(0.85))
+            }
+        }
+    }
+
+    // MARK: - Tool & Color Actions
+
+    private func handleToolTap(_ tool: EditorTool) {
+        if tool == .text {
+            let wasAlreadyText = (selectedTool == .text)
+            selectedTool = .text
+            selectedNumberId = nil
+            // Mở bàn phím nhập chữ ngay lập tức nếu chưa có chữ nào hoặc bấm lại nút Chữ
+            if wasAlreadyText || textAnnotations.isEmpty {
+                openInlineTextEditor(
+                    existingId: nil,
+                    currentText: "",
+                    center: CGPoint(x: 0.5, y: 0.46),
+                    colorHex: selectedColorHex,
+                    fontRatio: currentFontSizeRatio
+                )
+            }
+            return
+        }
+
+        selectedTool = tool
+        selectedTextId = nil
+        if tool != .number {
+            selectedNumberId = nil
+        }
+    }
+
+    private func applySelectedColor(_ hex: UInt32) {
+        selectedColorHex = hex
+        if let selId = selectedTextId,
+           let idx = annotations.firstIndex(where: { $0.id == selId }),
+           case .text(_, let val, let center, _, let ratio) = annotations[idx] {
+            annotations[idx] = .text(id: selId, value: val, center: center, colorHex: hex, fontSizeRatio: ratio)
+        } else if let numId = selectedNumberId,
+                  let idx = annotations.firstIndex(where: { $0.id == numId }),
+                  case .number(_, let num, let center, _, let ratio) = annotations[idx] {
+            annotations[idx] = .number(id: numId, value: num, center: center, colorHex: hex, sizeRatio: ratio)
+        }
+    }
+
+    private func handleCustomColorPicked(_ color: Color) {
+        let hex = Self.hexFromColor(color)
+        applySelectedColor(hex)
+
+        // Không lưu trùng vào danh sách màu tuỳ chọn nếu trùng màu mặc định
+        if editorColorPalette.contains(where: { $0.hex == hex }) {
+            return
+        }
+
+        if let slot = activeCustomColorSlot, customColors.indices.contains(slot) {
+            customColors[slot] = hex
+            // Loại bỏ trùng lặp ở vị trí khác nếu kéo trúng màu đã lưu trước đó
+            var deduplicated: [UInt32] = []
+            for (i, c) in customColors.enumerated() {
+                if i == slot || !deduplicated.contains(c) {
+                    deduplicated.append(c)
                 }
             }
-            .padding(16)
-            .background(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(Color(hex: 0x18181B))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
-            )
-            .padding(.horizontal, 20)
+            customColors = deduplicated
+            activeCustomColorSlot = customColors.firstIndex(of: hex)
+        } else if let existingIdx = customColors.firstIndex(of: hex) {
+            activeCustomColorSlot = existingIdx
+        } else {
+            customColors.append(hex)
+            if customColors.count > Self.maxCustomColors {
+                customColors.removeFirst(customColors.count - Self.maxCustomColors)
+            }
+            activeCustomColorSlot = customColors.count - 1
         }
+        Self.saveCustomColors(customColors)
+    }
+
+    private func removeCustomColor(_ hex: UInt32) {
+        customColors.removeAll { $0 == hex }
+        activeCustomColorSlot = nil
+        Self.saveCustomColors(customColors)
+        if selectedColorHex == hex {
+            selectedColorHex = editorColorPalette.first?.hex ?? 0xEF4444
+        }
+    }
+
+    private static func loadCustomColors() -> [UInt32] {
+        guard let raw = UserDefaults.standard.array(forKey: customColorsKey) as? [Int] else {
+            return []
+        }
+        return raw.prefix(maxCustomColors).map { UInt32(max(0, min($0, 0xFFFFFF))) }
+    }
+
+    private static func saveCustomColors(_ colors: [UInt32]) {
+        UserDefaults.standard.set(colors.map { Int($0) }, forKey: customColorsKey)
+    }
+
+    private static func hexFromColor(_ color: Color) -> UInt32 {
+        let uiColor = UIColor(color)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        if uiColor.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            let ri = UInt32(round(min(max(r, 0), 1) * 255))
+            let gi = UInt32(round(min(max(g, 0), 1) * 255))
+            let bi = UInt32(round(min(max(b, 0), 1) * 255))
+            return (ri << 16) | (gi << 8) | bi
+        }
+        if let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
+           let cg = uiColor.cgColor.converted(to: sRGB, intent: .defaultIntent, options: nil),
+           let comps = cg.components, comps.count >= 3 {
+            let ri = UInt32(round(min(max(comps[0], 0), 1) * 255))
+            let gi = UInt32(round(min(max(comps[1], 0), 1) * 255))
+            let bi = UInt32(round(min(max(comps[2], 0), 1) * 255))
+            return (ri << 16) | (gi << 8) | bi
+        }
+        return 0xEF4444
     }
 
     // MARK: - Gestures & Drawing Helpers
@@ -571,11 +927,33 @@ struct PhotoEditorModalView: View {
         }
     }
 
+    private var numberAnnotations: [PhotoAnnotation] {
+        annotations.filter {
+            if case .number = $0 { return true }
+            return false
+        }
+    }
+
     private func selectTextAnnotation(id: UUID, colorHex: UInt32, fontRatio: CGFloat) {
         selectedTextId = id
+        selectedNumberId = nil
         selectedColorHex = colorHex
         let slider = (fontRatio - Self.minFontRatio) / (Self.maxFontRatio - Self.minFontRatio)
         sizeSliderValue = min(max(slider, 0), 1)
+    }
+
+    private func selectNumberAnnotation(id: UUID, colorHex: UInt32, sizeRatio: CGFloat) {
+        selectedNumberId = id
+        selectedTextId = nil
+        selectedColorHex = colorHex
+        let slider = (sizeRatio - Self.minBadgeRatio) / (Self.maxBadgeRatio - Self.minBadgeRatio)
+        sizeSliderValue = min(max(slider, 0), 1)
+    }
+
+    private func deleteAnnotation(id: UUID) {
+        annotations.removeAll { $0.id == id }
+        if selectedTextId == id { selectedTextId = nil }
+        if selectedNumberId == id { selectedNumberId = nil }
     }
 
     private func drawingGesture(in size: CGSize) -> some Gesture {
@@ -587,6 +965,9 @@ struct PhotoEditorModalView: View {
 
                 if selectedTool != .text && selectedTextId != nil {
                     selectedTextId = nil
+                }
+                if selectedTool != .number && selectedNumberId != nil {
+                    selectedNumberId = nil
                 }
 
                 switch selectedTool {
@@ -626,19 +1007,53 @@ struct PhotoEditorModalView: View {
                             lineWidthRatio: currentLineWidthRatio
                         )
                     }
-                case .text:
+                case .number, .text:
                     break
                 }
             }
             .onEnded { value in
                 guard size.width > 1, size.height > 1 else { return }
+
+                if selectedTool == .number {
+                    let pt = normalize(value.location, in: size)
+                    let clamped = CGPoint(
+                        x: min(max(pt.x, 0.04), 0.96),
+                        y: min(max(pt.y, 0.04), 0.96)
+                    )
+                    let newId = UUID()
+                    annotations.append(
+                        .number(
+                            id: newId,
+                            value: nextBadgeNumber,
+                            center: clamped,
+                            colorHex: selectedColorHex,
+                            sizeRatio: currentBadgeSizeRatio
+                        )
+                    )
+                    selectedNumberId = nil
+                    redoStack.removeAll()
+                    numberHaptic.impactOccurred()
+                    numberHaptic.prepare()
+                    return
+                }
+
                 if selectedTool == .text {
+                    if selectedTextId != nil {
+                        selectedTextId = nil
+                        return
+                    }
                     let pt = normalize(value.location, in: size)
                     let clamped = CGPoint(
                         x: min(max(pt.x, 0.12), 0.88),
                         y: min(max(pt.y, 0.12), 0.88)
                     )
-                    openTextEditor(existingId: nil, currentText: "", center: clamped, colorHex: selectedColorHex)
+                    openInlineTextEditor(
+                        existingId: nil,
+                        currentText: "",
+                        center: clamped,
+                        colorHex: selectedColorHex,
+                        fontRatio: currentFontSizeRatio
+                    )
                     return
                 }
 
@@ -655,7 +1070,7 @@ struct PhotoEditorModalView: View {
                     let smoothed = StrokeSmoother.smooth(pts)
                     annotations.append(.freehand(id: id, points: smoothed, colorHex: hex, lineWidthRatio: lw))
                     redoStack.removeAll()
-                case .text:
+                case .number, .text:
                     break
                 }
             }
@@ -698,34 +1113,44 @@ struct PhotoEditorModalView: View {
                 style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round)
             )
 
-        case .text:
+        case .number, .text:
             break
         }
     }
 
-    private func openTextEditor(existingId: UUID?, currentText: String, center: CGPoint, colorHex: UInt32) {
+    // MARK: - Inline Text Editor State Transitions
+
+    private func openInlineTextEditor(
+        existingId: UUID?,
+        currentText: String,
+        center: CGPoint,
+        colorHex: UInt32,
+        fontRatio: CGFloat
+    ) {
         editingTextId = existingId
         textDraft = currentText
         pendingTextCenter = center
         selectedColorHex = colorHex
-        withAnimation(.easeOut(duration: 0.15)) {
-            textComposerOpen = true
+        let slider = (fontRatio - Self.minFontRatio) / (Self.maxFontRatio - Self.minFontRatio)
+        sizeSliderValue = min(max(slider, 0), 1)
+        withAnimation(.easeOut(duration: 0.14)) {
+            isInlineTextEditing = true
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             textFieldFocused = true
         }
     }
 
-    private func dismissTextComposer() {
+    private func cancelInlineText() {
         textFieldFocused = false
-        withAnimation(.easeIn(duration: 0.14)) {
-            textComposerOpen = false
+        withAnimation(.easeIn(duration: 0.12)) {
+            isInlineTextEditing = false
         }
         editingTextId = nil
         textDraft = ""
     }
 
-    private func confirmTextComposer() {
+    private func commitInlineText() {
         let trimmed = textDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         if let existingId = editingTextId {
             if trimmed.isEmpty {
@@ -755,7 +1180,7 @@ struct PhotoEditorModalView: View {
             selectedTextId = newId
             redoStack.removeAll()
         }
-        dismissTextComposer()
+        cancelInlineText()
     }
 
     private func updateTextCenter(id: UUID, newCenter: CGPoint) {
@@ -764,9 +1189,16 @@ struct PhotoEditorModalView: View {
         annotations[idx] = .text(id: id, value: value, center: newCenter, colorHex: hex, fontSizeRatio: fontRatio)
     }
 
+    private func updateNumberCenter(id: UUID, newCenter: CGPoint) {
+        guard let idx = annotations.firstIndex(where: { $0.id == id }),
+              case .number(_, let num, _, let hex, let sizeRatio) = annotations[idx] else { return }
+        annotations[idx] = .number(id: id, value: num, center: newCenter, colorHex: hex, sizeRatio: sizeRatio)
+    }
+
     private func undo() {
         guard let last = annotations.popLast() else { return }
         if selectedTextId == last.id { selectedTextId = nil }
+        if selectedNumberId == last.id { selectedNumberId = nil }
         redoStack.append(last)
     }
 
@@ -956,6 +1388,58 @@ enum PhotoAnnotationRenderer {
                     bezier.lineJoinStyle = .round
                     UIColor(hex: hex).setStroke()
                     bezier.stroke()
+
+                case .number(_, let num, let center, let hex, let sizeRatio):
+                    let diameter = max(24, minSide * sizeRatio)
+                    let centerPt = CGPoint(x: center.x * outSize.width, y: center.y * outSize.height)
+                    let circleRect = CGRect(
+                        x: centerPt.x - diameter / 2,
+                        y: centerPt.y - diameter / 2,
+                        width: diameter,
+                        height: diameter
+                    )
+
+                    cgCtx.saveGState()
+                    cgCtx.setShadow(
+                        offset: CGSize(width: 0, height: max(1, diameter * 0.05)),
+                        blur: max(3, diameter * 0.14),
+                        color: UIColor.black.withAlphaComponent(0.55).cgColor
+                    )
+                    cgCtx.setFillColor(UIColor(hex: hex).cgColor)
+                    cgCtx.fillEllipse(in: circleRect)
+                    cgCtx.restoreGState()
+
+                    let isLight = isLightColorHex(hex)
+                    let ringColor = isLight
+                        ? UIColor.black.withAlphaComponent(0.45)
+                        : UIColor.white.withAlphaComponent(0.92)
+                    cgCtx.saveGState()
+                    cgCtx.setStrokeColor(ringColor.cgColor)
+                    cgCtx.setLineWidth(max(1.5, diameter * 0.08))
+                    cgCtx.strokeEllipse(in: circleRect)
+                    cgCtx.restoreGState()
+
+                    let fontSize = diameter * (num >= 100 ? 0.40 : (num >= 10 ? 0.48 : 0.56))
+                    let baseFont = UIFont.systemFont(ofSize: fontSize, weight: .bold)
+                    let roundedFont: UIFont
+                    if let roundedDesc = baseFont.fontDescriptor.withDesign(.rounded) {
+                        roundedFont = UIFont(descriptor: roundedDesc, size: fontSize)
+                    } else {
+                        roundedFont = baseFont
+                    }
+
+                    let digitColor = isLight ? UIColor(hex: 0x111111) : UIColor.white
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: roundedFont,
+                        .foregroundColor: digitColor
+                    ]
+                    let nsNum = "\(num)" as NSString
+                    let textSize = nsNum.size(withAttributes: attrs)
+                    let drawPoint = CGPoint(
+                        x: centerPt.x - textSize.width / 2,
+                        y: centerPt.y - textSize.height / 2
+                    )
+                    nsNum.draw(at: drawPoint, withAttributes: attrs)
 
                 case .text(_, let value, let center, let hex, let fontRatio):
                     let fontSize = max(16, minSide * fontRatio)

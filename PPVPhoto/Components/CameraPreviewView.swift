@@ -2,8 +2,6 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-/// UIViewRepresentable hiển thị trực tiếp AVCaptureVideoPreviewLayer qua GPU (60fps zero-copy).
-/// Hỗ trợ chạm để lấy nét và chụm/tách 2 ngón (pinch-to-zoom) mượt mà.
 struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
     let orientation: AVCaptureVideoOrientation
@@ -11,90 +9,112 @@ struct CameraPreviewView: UIViewRepresentable {
     let onTapFocus: (CGPoint) -> Void
     let onZoomChanged: (CGFloat) -> Void
 
-    func makeUIView(context: Context) -> PreviewContainerView {
-        let view = PreviewContainerView()
-        view.backgroundColor = .black
+    func makeUIView(context: Context) -> CameraPreviewUIView {
+        let view = CameraPreviewUIView()
         view.previewLayer.session = session
         view.previewLayer.videoGravity = .resizeAspectFill
-        view.currentZoom = currentZoom
         view.onTapFocus = onTapFocus
         view.onZoomChanged = onZoomChanged
+        view.currentZoom = currentZoom
+        view.updateOrientation(orientation)
         return view
     }
 
-    func updateUIView(_ uiView: PreviewContainerView, context: Context) {
-        uiView.currentZoom = currentZoom
+    func updateUIView(_ uiView: CameraPreviewUIView, context: Context) {
+        if uiView.previewLayer.session !== session {
+            uiView.previewLayer.session = session
+        }
         uiView.onTapFocus = onTapFocus
         uiView.onZoomChanged = onZoomChanged
-        if let connection = uiView.previewLayer.connection,
-           connection.isVideoOrientationSupported,
-           connection.videoOrientation != orientation {
-            connection.videoOrientation = orientation
+        uiView.currentZoom = currentZoom
+        uiView.updateOrientation(orientation)
+    }
+}
+
+final class CameraPreviewUIView: UIView {
+    override class var layerClass: AnyClass {
+        AVCaptureVideoPreviewLayer.self
+    }
+
+    var previewLayer: AVCaptureVideoPreviewLayer {
+        layer as! AVCaptureVideoPreviewLayer
+    }
+
+    var onTapFocus: ((CGPoint) -> Void)?
+    var onZoomChanged: ((CGFloat) -> Void)?
+    var currentZoom: CGFloat = 1.0
+
+    private var pinchStartZoom: CGFloat = 1.0
+    private let focusIndicator = UIView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        setupFocusIndicator()
+        setupGestures()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func updateOrientation(_ orientation: AVCaptureVideoOrientation) {
+        if let connection = previewLayer.connection, connection.isVideoOrientationSupported {
+            if connection.videoOrientation != orientation {
+                connection.videoOrientation = orientation
+            }
         }
     }
 
-    final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
-        var currentZoom: CGFloat = 1.0
-        var onTapFocus: ((CGPoint) -> Void)?
-        var onZoomChanged: ((CGFloat) -> Void)?
+    private func setupFocusIndicator() {
+        focusIndicator.frame = CGRect(x: 0, y: 0, width: 64, height: 64)
+        focusIndicator.layer.borderColor = UIColor(hex: 0xFACC15).cgColor
+        focusIndicator.layer.borderWidth = 1.5
+        focusIndicator.layer.cornerRadius = 6
+        focusIndicator.alpha = 0
+        focusIndicator.isUserInteractionEnabled = false
+        addSubview(focusIndicator)
+    }
 
-        private var pinchStartZoom: CGFloat = 1.0
-        private var tapGesture: UITapGestureRecognizer!
-        private var pinchGesture: UIPinchGestureRecognizer!
+    private func setupGestures() {
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        addGestureRecognizer(tap)
 
-        override class var layerClass: AnyClass {
-            AVCaptureVideoPreviewLayer.self
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+        addGestureRecognizer(pinch)
+    }
+
+    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        let point = gesture.location(in: self)
+        let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: point)
+        onTapFocus?(devicePoint)
+        animateFocusIndicator(at: point)
+    }
+
+    @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            pinchStartZoom = currentZoom
+        case .changed:
+            let nextZoom = pinchStartZoom * gesture.scale
+            onZoomChanged?(nextZoom)
+        default:
+            break
         }
+    }
 
-        var previewLayer: AVCaptureVideoPreviewLayer {
-            layer as! AVCaptureVideoPreviewLayer
-        }
+    private func animateFocusIndicator(at point: CGPoint) {
+        focusIndicator.layer.removeAllAnimations()
+        focusIndicator.center = point
+        focusIndicator.transform = CGAffineTransform(scaleX: 1.35, y: 1.35)
+        focusIndicator.alpha = 1.0
 
-        override init(frame: CGRect) {
-            super.init(frame: frame)
-            tapGesture = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
-            tapGesture.cancelsTouchesInView = false
-            tapGesture.delegate = self
-            addGestureRecognizer(tapGesture)
-
-            pinchGesture = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
-            pinchGesture.cancelsTouchesInView = false
-            pinchGesture.delegate = self
-            addGestureRecognizer(pinchGesture)
-        }
-
-        required init?(coder: NSCoder) {
-            fatalError("init(coder:) has not been implemented")
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            // Pinch 2 ngón hoạt động trên toàn bộ khung ngắm
-            if gestureRecognizer === pinchGesture {
-                return true
-            }
-            // Tap lấy nét tránh hàng nút góc trên (54pt) và vùng thanh zoom cong phía dưới (82pt)
-            let point = touch.location(in: self)
-            if point.y < 54 { return false }
-            if point.y > bounds.height - 82 { return false }
-            return true
-        }
-
-        @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
-            let point = gesture.location(in: self)
-            let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: point)
-            onTapFocus?(devicePoint)
-        }
-
-        @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
-            switch gesture.state {
-            case .began:
-                pinchStartZoom = currentZoom
-            case .changed:
-                let target = pinchStartZoom * gesture.scale
-                onZoomChanged?(target)
-            default:
-                break
-            }
+        UIView.animate(withDuration: 0.2, animations: {
+            self.focusIndicator.transform = .identity
+        }) { _ in
+            UIView.animate(withDuration: 0.35, delay: 0.55, options: [], animations: {
+                self.focusIndicator.alpha = 0
+            }, completion: nil)
         }
     }
 }

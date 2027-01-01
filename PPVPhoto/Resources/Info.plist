@@ -23,11 +23,11 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>PPV Photo cần quyền truy cập camera để chụp ảnh tiến độ và đóng dấu thông tin.</string>
-	<key>NSPhotoLibraryUsageDescription</key>
-	<string>PPV Photo cần quyền truy cập thư viện ảnh để tải ảnh lên và đóng dấu thông tin.</string>
+	<string>PPV Photo cần truy cập Camera để chụp ảnh tiến độ và đóng hàng.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>PPV Photo cần quyền lưu ảnh đã đóng dấu vào thư viện ảnh trên iPhone của bạn.</string>
+	<string>PPV Photo cần quyền lưu ảnh đã đóng dấu vào album PPV-Photo.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>PPV Photo cần truy cập Thư viện ảnh để chọn ảnh đóng dấu, xem và chỉnh sửa ảnh trong album PPV-Photo.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -48,7 +48,7 @@
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
 	</array>
-	<key>UIViewControllerBasedStatusBarAppearance</key>
-	<false/>
+	<key>UIUserInterfaceStyle</key>
+	<string>Dark</string>
 </dict>
 </plist>

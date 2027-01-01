@@ -18,6 +18,11 @@ struct ContentView: View {
             backgroundGradient
                 .ignoresSafeArea()
 
+            VolumeButtonShutterView(isEnabled: isVolumeShutterEnabled) {
+                viewModel.capturePhoto()
+            }
+            .frame(width: 1, height: 1)
+
             VStack(spacing: 0) {
                 cameraArea
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -49,7 +54,7 @@ struct ContentView: View {
                         .padding(.vertical, 10)
                         .background(
                             Capsule()
-                                .fill(Color(hex: 0x18181B, opacity: 0.85))
+                                .fill(Color.black.opacity(0.92))
                         )
                         .overlay(
                             Capsule()
@@ -110,6 +115,7 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
+                viewModel.syncClockIfNeeded()
                 viewModel.galleryStore.refreshAlbum()
                 viewModel.startOrientationMonitoring()
                 viewModel.cameraService.start()
@@ -122,6 +128,17 @@ struct ContentView: View {
             ShareSheet(activityItems: viewModel.shareURLs)
         }
         .preferredColorScheme(.dark)
+    }
+
+    private var isVolumeShutterEnabled: Bool {
+        scenePhase == .active &&
+        viewModel.activeField == nil &&
+        viewModel.pendingPreview == nil &&
+        !viewModel.galleryOpen &&
+        viewModel.uploadBatch.isEmpty &&
+        !viewModel.presetModalOpen &&
+        !viewModel.isShareSheetPresented &&
+        !viewModel.isProcessingUpload
     }
 
     // MARK: - Software Kelvin Preview Tint
@@ -140,21 +157,7 @@ struct ContentView: View {
     // MARK: - Background
 
     private var backgroundGradient: some View {
-        ZStack {
-            Color(hex: 0x0A0A0C)
-            RadialGradient(
-                colors: [Color(hex: 0x1C1C22), .clear],
-                center: .topLeading,
-                startRadius: 10,
-                endRadius: 500
-            )
-            RadialGradient(
-                colors: [Color(hex: 0x14141A), .clear],
-                center: .bottomTrailing,
-                startRadius: 10,
-                endRadius: 500
-            )
-        }
+        Color.black
     }
 
     // MARK: - Camera Area (cố định tỉ lệ 2:3 hướng dọc)
@@ -222,35 +225,23 @@ struct ContentView: View {
 
                     // Top-left compact controls: [Flash] [EV] [K]
                     VStack {
-                        HStack(spacing: 7) {
-                            // Flash button
+                        HStack(spacing: 10) {
+                            // Flash button (chỉ hiển thị biểu tượng, không viền/nền)
                             Button {
                                 viewModel.toggleFlash()
                             } label: {
                                 let flashOn = viewModel.cameraService.isFlashEnabled
                                 Image(systemName: flashOn ? "bolt.fill" : "bolt.slash.fill")
-                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .font(.system(size: 16, weight: .semibold))
                                     .foregroundColor(flashOn ? Color(hex: 0xFACC15) : .white)
+                                    .shadow(color: .black.opacity(0.8), radius: 3, x: 0, y: 1)
                                     .frame(width: 34, height: 34)
-                                    .background(
-                                        flashOn
-                                            ? Color(hex: 0xFACC15, opacity: 0.22)
-                                            : Color(hex: 0x1C1C1E, opacity: 0.45)
-                                    )
-                                    .overlay(
-                                        Circle().stroke(
-                                            flashOn
-                                                ? Color(hex: 0xFACC15, opacity: 0.75)
-                                                : Color.white.opacity(0.22),
-                                            lineWidth: 1
-                                        )
-                                    )
-                                    .clipShape(Circle())
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Đèn flash")
 
-                            // EV toggle button
+                            // EV toggle button (chỉ hiển thị chữ, không viền/nền)
                             Button {
                                 withAnimation(.easeOut(duration: 0.16)) {
                                     activeSlider = (activeSlider == .exposure) ? .none : .exposure
@@ -261,29 +252,17 @@ struct ContentView: View {
                                 let isOpen = activeSlider == .exposure
                                 let evText = isAdjusted ? String(format: "EV %+.1f", bias) : "EV"
                                 Text(evText)
-                                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                    .font(.system(size: 13, weight: .bold, design: .monospaced))
                                     .foregroundColor(isOpen || isAdjusted ? Color(hex: 0xFACC15) : .white)
-                                    .padding(.horizontal, 10)
-                                    .frame(height: 34)
-                                    .background(
-                                        isOpen || isAdjusted
-                                            ? Color(hex: 0xFACC15, opacity: 0.2)
-                                            : Color(hex: 0x1C1C1E, opacity: 0.45)
-                                    )
-                                    .overlay(
-                                        Capsule().stroke(
-                                            isOpen || isAdjusted
-                                                ? Color(hex: 0xFACC15, opacity: 0.75)
-                                                : Color.white.opacity(0.22),
-                                            lineWidth: 1
-                                        )
-                                    )
-                                    .clipShape(Capsule())
+                                    .shadow(color: .black.opacity(0.8), radius: 3, x: 0, y: 1)
+                                    .padding(.horizontal, 6)
+                                    .frame(minHeight: 34)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Chỉnh độ sáng EV")
 
-                            // Kelvin (K) white balance toggle button
+                            // Kelvin (K) white balance toggle button (chỉ hiển thị chữ, không viền/nền)
                             Button {
                                 withAnimation(.easeOut(duration: 0.16)) {
                                     activeSlider = (activeSlider == .kelvin) ? .none : .kelvin
@@ -294,32 +273,20 @@ struct ContentView: View {
                                 let isOpen = activeSlider == .kelvin
                                 let kText = kelvin.map { "\(Int(round($0 / 100) * 100))K" } ?? "K"
                                 Text(kText)
-                                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                    .font(.system(size: 13, weight: .bold, design: .monospaced))
                                     .foregroundColor(isOpen || isCustom ? Color(hex: 0xFBBF24) : .white)
-                                    .padding(.horizontal, 10)
-                                    .frame(minWidth: 34, minHeight: 34)
-                                    .background(
-                                        isOpen || isCustom
-                                            ? Color(hex: 0xFBBF24, opacity: 0.2)
-                                            : Color(hex: 0x1C1C1E, opacity: 0.45)
-                                    )
-                                    .overlay(
-                                        Capsule().stroke(
-                                            isOpen || isCustom
-                                                ? Color(hex: 0xFBBF24, opacity: 0.75)
-                                                : Color.white.opacity(0.22),
-                                            lineWidth: 1
-                                        )
-                                    )
-                                    .clipShape(Capsule())
+                                    .shadow(color: .black.opacity(0.8), radius: 3, x: 0, y: 1)
+                                    .padding(.horizontal, 6)
+                                    .frame(minWidth: 28, minHeight: 34)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Chỉnh nhiệt độ màu Kelvin")
 
                             Spacer()
                         }
-                        .padding(.top, 10)
-                        .padding(.leading, 10)
+                        .padding(.top, 8)
+                        .padding(.leading, 8)
                         Spacer()
 
                         // Curved Zoom Dial at bottom-center (above watermark lines)
@@ -383,11 +350,11 @@ struct ContentView: View {
         .padding(.bottom, 10)
         .background(
             Rectangle()
-                .fill(Color(hex: 0x1E1E22, opacity: 0.42))
+                .fill(Color.black)
                 .overlay(
                     Rectangle()
                         .frame(height: 1)
-                        .foregroundColor(Color.white.opacity(0.14)),
+                        .foregroundColor(Color.white.opacity(0.12)),
                     alignment: .top
                 )
                 .ignoresSafeArea(edges: .bottom)
@@ -519,7 +486,7 @@ struct ContentView: View {
                         .font(.system(size: 20, weight: .semibold))
                         .foregroundColor(.white)
                         .frame(width: 46, height: 46)
-                        .background(Color(hex: 0x1C1C1E, opacity: 0.52))
+                        .background(Color.black)
                         .overlay(
                             Circle().stroke(Color.white.opacity(0.2), lineWidth: 1)
                         )
@@ -548,7 +515,7 @@ struct ContentView: View {
                                     .font(.system(size: 18, weight: .semibold))
                                     .foregroundColor(.white.opacity(0.85))
                                     .frame(width: 46, height: 46)
-                                    .background(Color(hex: 0x1C1C1E, opacity: 0.52))
+                                    .background(Color.black)
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                                             .stroke(Color.white.opacity(0.2), lineWidth: 1)
@@ -604,7 +571,7 @@ struct ContentView: View {
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundColor(.white)
                         .frame(width: 46, height: 46)
-                        .background(Color(hex: 0x1C1C1E, opacity: 0.52))
+                        .background(Color.black)
                         .overlay(
                             Circle().stroke(Color.white.opacity(0.2), lineWidth: 1)
                         )

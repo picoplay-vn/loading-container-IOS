@@ -58,7 +58,10 @@ final class AppViewModel: ObservableObject {
 
     private var toastTask: Task<Void, Never>?
     private var clockTimer: Timer?
+    private var lastMinuteBucket: Int = WatermarkEngine.currentMinuteBucket()
     private var cancellables: Set<AnyCancellable> = []
+    private let shutterHaptic = UIImpactFeedbackGenerator(style: .medium)
+    private let stampQueue = DispatchQueue(label: "vn.picoplay.ppvphoto.stamp", qos: .userInitiated)
     private let motionManager = CMMotionManager()
     private let motionQueue: OperationQueue = {
         let q = OperationQueue()
@@ -82,6 +85,7 @@ final class AppViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        shutterHaptic.prepare()
         startClockTimer()
         startOrientationMonitoring()
     }
@@ -93,16 +97,23 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - Clock
 
+    func syncClockIfNeeded() {
+        let bucket = WatermarkEngine.currentMinuteBucket()
+        guard bucket != lastMinuteBucket else { return }
+        lastMinuteBucket = bucket
+        let next = WatermarkEngine.currentTimeString()
+        if next != timeString {
+            timeString = next
+        }
+    }
+
     private func startClockTimer() {
         clockTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                let next = WatermarkEngine.currentTimeString()
-                if next != self.timeString {
-                    self.timeString = next
-                }
+                self?.syncClockIfNeeded()
             }
         }
+        clockTimer?.tolerance = 0.25
     }
 
     // MARK: - Persistence
@@ -165,7 +176,8 @@ final class AppViewModel: ObservableObject {
 
     func startOrientationMonitoring() {
         guard motionManager.isAccelerometerAvailable, !motionManager.isAccelerometerActive else { return }
-        motionManager.accelerometerUpdateInterval = 0.15
+        motionManager.accelerometerUpdateInterval = 0.2
+        var lastDetected: PhotoOrientation? = photoOrientation
         motionManager.startAccelerometerUpdates(to: motionQueue) { [weak self] data, _ in
             guard let data else { return }
             let ax = data.acceleration.x
@@ -186,7 +198,8 @@ final class AppViewModel: ObservableObject {
                 detected = nil
             }
 
-            guard let next = detected else { return }
+            guard let next = detected, next != lastDetected else { return }
+            lastDetected = next
             Task { @MainActor [weak self] in
                 guard let self, self.photoOrientation != next else { return }
                 self.photoOrientation = next
@@ -224,37 +237,46 @@ final class AppViewModel: ObservableObject {
             return
         }
 
-        let impact = UIImpactFeedbackGenerator(style: .medium)
-        impact.impactOccurred()
+        shutterHaptic.impactOccurred()
+        shutterHaptic.prepare()
 
+        syncClockIfNeeded()
         let currentFields = fields
-        let currentTime = WatermarkEngine.currentTimeString()
+        let currentTime = timeString
         let targetAspect = photoOrientation.targetAspect
         let softwareKelvin: Float? = cameraService.usesSoftwareKelvin ? cameraService.colorTemperatureKelvin : nil
+        let queue = stampQueue
 
         Task {
-            guard let rawImage = await cameraService.capturePhoto() else {
+            guard let rawData = await cameraService.capturePhotoData() else {
                 showToast("Camera chưa sẵn sàng")
                 return
             }
 
-            let stamped = await Task.detached(priority: .userInitiated) {
-                WatermarkEngine.stampCameraImage(
-                    rawImage,
-                    targetAspect: targetAspect,
-                    fields: currentFields,
-                    timeString: currentTime,
-                    softwareKelvin: softwareKelvin
-                )
-            }.value
+            let stamped: (thumbnail: UIImage, jpegData: Data)? = await withCheckedContinuation { continuation in
+                queue.async {
+                    let result = WatermarkEngine.stampCameraData(
+                        rawData,
+                        targetAspect: targetAspect,
+                        fields: currentFields,
+                        timeString: currentTime,
+                        softwareKelvin: softwareKelvin
+                    )
+                    continuation.resume(returning: result)
+                }
+            }
 
             guard let result = stamped else {
                 showToast("Không lưu được ảnh")
                 return
             }
 
+            // Cập nhật ngay ảnh nhỏ góc trái sau khi chụp xong để phản hồi tức thì khi chụp liên tiếp
+            galleryStore.updateOptimisticThumbnail(result.thumbnail)
+
             let savedToAlbum = await galleryStore.saveToPhotosLibrary(jpegDataList: [result.jpegData])
             if !savedToAlbum {
+                galleryStore.refreshAlbum()
                 showToast("Vui lòng cho phép quyền Lưu ảnh trong Cài đặt", durationSeconds: 1.8)
             }
         }
@@ -348,21 +370,25 @@ final class AppViewModel: ObservableObject {
         }
 
         isProcessingUpload = true
+        syncClockIfNeeded()
         let currentFields = fields
-        let currentTime = WatermarkEngine.currentTimeString()
+        let currentTime = timeString
+        let queue = stampQueue
 
         Task {
             defer { isProcessingUpload = false }
 
             if list.count == 1 {
-                guard let data = try? await list[0].loadTransferable(type: Data.self),
-                      let rawImage = UIImage(data: data) else {
+                guard let data = try? await list[0].loadTransferable(type: Data.self) else {
                     showToast("Không mở được ảnh này")
                     return
                 }
-                let stamped = await Task.detached(priority: .userInitiated) {
-                    WatermarkEngine.stampUploadedImage(rawImage, fields: currentFields, timeString: currentTime)
-                }.value
+                let stamped: (image: UIImage, jpegData: Data)? = await withCheckedContinuation { continuation in
+                    queue.async {
+                        let result = WatermarkEngine.stampUploadedData(data, fields: currentFields, timeString: currentTime)
+                        continuation.resume(returning: result)
+                    }
+                }
 
                 guard let result = stamped else {
                     showToast("Không mở được ảnh này")
@@ -373,15 +399,18 @@ final class AppViewModel: ObservableObject {
             }
 
             var stampedItems: [UploadBatchItem] = []
+            stampedItems.reserveCapacity(list.count)
             for (idx, item) in list.enumerated() {
                 showToast("Đang xử lý ảnh \(idx + 1)/\(list.count)…", durationSeconds: 60)
-                guard let data = try? await item.loadTransferable(type: Data.self),
-                      let rawImage = UIImage(data: data) else {
+                guard let data = try? await item.loadTransferable(type: Data.self) else {
                     continue
                 }
-                let stamped = await Task.detached(priority: .userInitiated) {
-                    WatermarkEngine.stampUploadedImage(rawImage, fields: currentFields, timeString: currentTime)
-                }.value
+                let stamped: (image: UIImage, jpegData: Data)? = await withCheckedContinuation { continuation in
+                    queue.async {
+                        let result = WatermarkEngine.stampUploadedData(data, fields: currentFields, timeString: currentTime)
+                        continuation.resume(returning: result)
+                    }
+                }
                 if let result = stamped {
                     stampedItems.append(
                         UploadBatchItem(

@@ -75,7 +75,7 @@ struct GalleryModalView: View {
             }
             .background(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(Color(hex: 0x141417, opacity: 0.98))
+                    .fill(Color.black)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -386,7 +386,7 @@ private struct AlbumPhotoCell: View {
     }
 
     var body: some View {
-        Color(hex: 0x1F1F24)
+        Color(hex: 0x0A0A0A)
             .aspectRatio(1, contentMode: .fit)
             .overlay {
                 if let image = thumbnail ?? galleryStore.cachedThumbnail(for: photo, targetSize: thumbTargetSize) {
@@ -476,7 +476,7 @@ private struct AlbumPhotoContextPreview: View {
                     .scaledToFit()
                     .frame(maxWidth: 320, maxHeight: 440)
             } else {
-                Color(hex: 0x18181B)
+                Color.black
                     .frame(width: 240, height: 320)
             }
         }

@@ -53,7 +53,7 @@ struct BigEditOverlayView: View {
         .padding(8)
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color(hex: 0x12141A, opacity: 0.94))
+                .fill(Color.black.opacity(0.96))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -118,7 +118,7 @@ struct BigEditOverlayView: View {
         .padding(14)
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(Color(hex: 0x12141A, opacity: 0.94))
+                .fill(Color.black.opacity(0.96))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)

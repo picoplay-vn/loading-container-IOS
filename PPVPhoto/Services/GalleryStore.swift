@@ -17,7 +17,7 @@ enum GallerySource: String, CaseIterable, Identifiable {
 }
 
 /// Quản lý trực tiếp thư viện ảnh iOS: chuyển đổi giữa album "PPV-Photo" do app tạo và "Tất cả ảnh",
-/// thumbnail cache, lưu ảnh mới, lưu đè ảnh sau khi chỉnh sửa, xoá và chia sẻ.
+/// thumbnail cache bằng NSCache tự giải phóng RAM, fetch bất đồng bộ không chặn mở app, lưu nhanh & debounced sync.
 @MainActor
 final class GalleryStore: NSObject, ObservableObject {
     static let maxItems = 60
@@ -35,17 +35,30 @@ final class GalleryStore: NSObject, ObservableObject {
     private let counterDateKey = "ppv_img_counter_date_v1"
     private let counterNumKey = "ppv_img_counter_num_v1"
 
+    private let fetchQueue = DispatchQueue(label: "vn.picoplay.ppvphoto.gallery.fetch", qos: .userInitiated)
     private var revisionMap: [String: Int] = [:]
-    private var thumbnailCache: [String: UIImage] = [:]
+    private var cachedAlbumId: String? = nil
+    private var refreshDebounceTask: Task<Void, Never>? = nil
+    private var activeRefreshGeneration: Int = 0
+
+    /// NSCache tự động giải phóng khi hệ điều hành thiếu RAM (tránh văng app khi duyệt nhiều ảnh).
+    private let thumbnailCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 260
+        cache.totalCostLimit = 40 * 1024 * 1024 // ~40MB
+        return cache
+    }()
 
     override init() {
         self.authorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         super.init()
         PHPhotoLibrary.shared().register(self)
-        refreshAlbum()
+        // Không gọi fetch đồng bộ ngay trên MainActor trong init() để mở app tức thì
+        scheduleRefresh(delayNanoseconds: 0)
     }
 
     deinit {
+        refreshDebounceTask?.cancel()
         PHPhotoLibrary.shared().unregisterChangeObserver(self)
     }
 
@@ -53,7 +66,14 @@ final class GalleryStore: NSObject, ObservableObject {
         authorizationStatus == .authorized || authorizationStatus == .limited
     }
 
-    // MARK: - Album Fetch & Sync
+    // MARK: - Optimistic Instant UI Update after Rapid Shutter
+
+    func updateOptimisticThumbnail(_ thumbnail: UIImage) {
+        latestThumbnail = thumbnail
+        appAlbumCount += 1
+    }
+
+    // MARK: - Album Fetch & Sync (Async Off-Main-Thread)
 
     func requestAuthorizationAndRefresh() async {
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
@@ -68,6 +88,21 @@ final class GalleryStore: NSObject, ObservableObject {
     }
 
     func refreshAlbum() {
+        scheduleRefresh(delayNanoseconds: 0)
+    }
+
+    private func scheduleRefresh(delayNanoseconds: UInt64) {
+        refreshDebounceTask?.cancel()
+        refreshDebounceTask = Task { [weak self] in
+            if delayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.performAsyncRefresh()
+        }
+    }
+
+    private func performAsyncRefresh() async {
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         authorizationStatus = status
 
@@ -78,54 +113,39 @@ final class GalleryStore: NSObject, ObservableObject {
             return
         }
 
-        // Luôn đồng bộ ảnh mới nhất + số lượng của album PPV-Photo cho nút thumbnail ngoài camera
-        let appAlbumAssets = fetchAppAlbumAssets()
-        appAlbumCount = appAlbumAssets.count
-        updateLatestThumbnail(firstAppPhoto: appAlbumAssets.first)
+        activeRefreshGeneration += 1
+        let gen = activeRefreshGeneration
+        let source = activeSource
+        let revisions = revisionMap
+        let knownAlbumId = cachedAlbumId
 
-        switch activeSource {
-        case .appAlbum:
-            items = appAlbumAssets
-        case .allPhotos:
-            items = fetchAllPhotoAssets()
+        let result: (albumId: String?, appAssets: [AlbumPhoto], displayItems: [AlbumPhoto]) = await withCheckedContinuation { continuation in
+            fetchQueue.async {
+                let album = Self.findAlbum(named: Self.photosAlbumName, cachedId: knownAlbumId)
+                let appAssets = Self.fetchAssets(in: album, revisions: revisions)
+                let displayItems: [AlbumPhoto]
+                switch source {
+                case .appAlbum:
+                    displayItems = appAssets
+                case .allPhotos:
+                    displayItems = Self.fetchAllAssets(revisions: revisions)
+                }
+                continuation.resume(returning: (album?.localIdentifier, appAssets, displayItems))
+            }
         }
+
+        guard gen == activeRefreshGeneration else { return }
+        cachedAlbumId = result.albumId
+        appAlbumCount = result.appAssets.count
+        items = result.displayItems
+        updateLatestThumbnail(firstAppPhoto: result.appAssets.first)
     }
 
-    private func fetchAppAlbumAssets() -> [AlbumPhoto] {
-        guard let album = fetchExistingAlbum(named: Self.photosAlbumName) else {
-            return []
+    nonisolated private static func findAlbum(named title: String, cachedId: String?) -> PHAssetCollection? {
+        if let cachedId,
+           let cached = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [cachedId], options: nil).firstObject {
+            return cached
         }
-
-        let fetchOptions = PHFetchOptions()
-        fetchOptions.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
-        fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-
-        let result = PHAsset.fetchAssets(in: album, options: fetchOptions)
-        var fetched: [AlbumPhoto] = []
-        fetched.reserveCapacity(result.count)
-        result.enumerateObjects { asset, _, _ in
-            let rev = self.revisionMap[asset.localIdentifier] ?? 0
-            fetched.append(AlbumPhoto(asset: asset, revision: rev))
-        }
-        return fetched
-    }
-
-    private func fetchAllPhotoAssets() -> [AlbumPhoto] {
-        let fetchOptions = PHFetchOptions()
-        fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-        fetchOptions.fetchLimit = Self.allPhotosFetchLimit
-
-        let result = PHAsset.fetchAssets(with: .image, options: fetchOptions)
-        var fetched: [AlbumPhoto] = []
-        fetched.reserveCapacity(result.count)
-        result.enumerateObjects { asset, _, _ in
-            let rev = self.revisionMap[asset.localIdentifier] ?? 0
-            fetched.append(AlbumPhoto(asset: asset, revision: rev))
-        }
-        return fetched
-    }
-
-    private func fetchExistingAlbum(named title: String) -> PHAssetCollection? {
         let fetchOptions = PHFetchOptions()
         fetchOptions.predicate = NSPredicate(format: "title = %@", title)
         return PHAssetCollection.fetchAssetCollections(
@@ -135,8 +155,45 @@ final class GalleryStore: NSObject, ObservableObject {
         ).firstObject
     }
 
+    nonisolated private static func fetchAssets(in album: PHAssetCollection?, revisions: [String: Int]) -> [AlbumPhoto] {
+        guard let album else { return [] }
+        let fetchOptions = PHFetchOptions()
+        fetchOptions.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+
+        let result = PHAsset.fetchAssets(in: album, options: fetchOptions)
+        var fetched: [AlbumPhoto] = []
+        fetched.reserveCapacity(result.count)
+        result.enumerateObjects { asset, _, _ in
+            let rev = revisions[asset.localIdentifier] ?? 0
+            fetched.append(AlbumPhoto(asset: asset, revision: rev))
+        }
+        return fetched
+    }
+
+    nonisolated private static func fetchAllAssets(revisions: [String: Int]) -> [AlbumPhoto] {
+        let fetchOptions = PHFetchOptions()
+        fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        fetchOptions.fetchLimit = allPhotosFetchLimit
+
+        let result = PHAsset.fetchAssets(with: .image, options: fetchOptions)
+        var fetched: [AlbumPhoto] = []
+        fetched.reserveCapacity(result.count)
+        result.enumerateObjects { asset, _, _ in
+            let rev = revisions[asset.localIdentifier] ?? 0
+            fetched.append(AlbumPhoto(asset: asset, revision: rev))
+        }
+        return fetched
+    }
+
     private func fetchOrCreateAlbum(named title: String) async -> PHAssetCollection? {
-        if let existing = fetchExistingAlbum(named: title) {
+        let knownId = cachedAlbumId
+        if let existing = await withCheckedContinuation({ continuation in
+            fetchQueue.async {
+                continuation.resume(returning: Self.findAlbum(named: title, cachedId: knownId))
+            }
+        }) {
+            cachedAlbumId = existing.localIdentifier
             return existing
         }
 
@@ -151,6 +208,7 @@ final class GalleryStore: NSObject, ObservableObject {
         }
 
         guard created, let localId = createdLocalId else { return nil }
+        cachedAlbumId = localId
         return PHAssetCollection.fetchAssetCollections(
             withLocalIdentifiers: [localId],
             options: nil
@@ -159,13 +217,13 @@ final class GalleryStore: NSObject, ObservableObject {
 
     // MARK: - Thumbnails & Full Image
 
-    private func cacheKey(for photo: AlbumPhoto, targetSize: CGSize) -> String {
+    private func cacheKey(for photo: AlbumPhoto, targetSize: CGSize) -> NSString {
         let modTs = Int(photo.asset.modificationDate?.timeIntervalSince1970 ?? 0)
-        return "\(photo.id)_\(photo.revision)_\(modTs)_\(Int(targetSize.width))x\(Int(targetSize.height))"
+        return "\(photo.id)_\(photo.revision)_\(modTs)_\(Int(targetSize.width))x\(Int(targetSize.height))" as NSString
     }
 
     func cachedThumbnail(for photo: AlbumPhoto, targetSize: CGSize) -> UIImage? {
-        thumbnailCache[cacheKey(for: photo, targetSize: targetSize)]
+        thumbnailCache.object(forKey: cacheKey(for: photo, targetSize: targetSize))
     }
 
     @discardableResult
@@ -175,7 +233,7 @@ final class GalleryStore: NSObject, ObservableObject {
         completion: @escaping (UIImage?) -> Void
     ) -> PHImageRequestID? {
         let key = cacheKey(for: photo, targetSize: targetSize)
-        if let cached = thumbnailCache[key] {
+        if let cached = thumbnailCache.object(forKey: key) {
             completion(cached)
             return nil
         }
@@ -194,12 +252,10 @@ final class GalleryStore: NSObject, ObservableObject {
         ) { [weak self] image, info in
             guard let image else { return }
             let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+            let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
             Task { @MainActor [weak self] in
                 if let self, !isDegraded {
-                    if self.thumbnailCache.count > 240 {
-                        self.thumbnailCache.removeAll()
-                    }
-                    self.thumbnailCache[key] = image
+                    self.thumbnailCache.setObject(image, forKey: key, cost: cost)
                 }
                 completion(image)
             }
@@ -240,11 +296,11 @@ final class GalleryStore: NSObject, ObservableObject {
         }
 
         let expectedId = first.id
-        let expectedRev = first.revision
         requestThumbnail(for: first, targetSize: targetSize) { [weak self] image in
             guard let self, let image else { return }
-            let currentFirst = self.fetchAppAlbumAssets().first
-            guard currentFirst?.id == expectedId, currentFirst?.revision == expectedRev else { return }
+            if self.activeSource == .appAlbum, let currentFirst = self.items.first, currentFirst.id != expectedId {
+                return
+            }
             self.latestThumbnail = image
         }
     }
@@ -253,7 +309,13 @@ final class GalleryStore: NSObject, ObservableObject {
 
     func saveToPhotosLibrary(jpegDataList: [Data]) async -> Bool {
         guard !jpegDataList.isEmpty else { return false }
-        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        let currentStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        let status: PHAuthorizationStatus
+        if currentStatus == .authorized || currentStatus == .limited {
+            status = currentStatus
+        } else {
+            status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        }
         authorizationStatus = status
         guard status == .authorized || status == .limited else { return false }
 
@@ -262,6 +324,7 @@ final class GalleryStore: NSObject, ObservableObject {
         let ok: Bool = await withCheckedContinuation { continuation in
             PHPhotoLibrary.shared().performChanges({
                 var placeholders: [PHObjectPlaceholder] = []
+                placeholders.reserveCapacity(jpegDataList.count)
                 for data in jpegDataList {
                     let req = PHAssetCreationRequest.forAsset()
                     req.addResource(with: .photo, data: data, options: nil)
@@ -279,7 +342,8 @@ final class GalleryStore: NSObject, ObservableObject {
         }
 
         if ok {
-            refreshAlbum()
+            // Debounce refresh để chụp liên tiếp nhiều tấm không kích hoạt fetch thừa liên tục
+            scheduleRefresh(delayNanoseconds: 180_000_000)
         }
         return ok
     }
@@ -295,9 +359,7 @@ final class GalleryStore: NSObject, ObservableObject {
             }
         }
         if ok {
-            for photo in targetPhotos {
-                purgeCache(for: photo.id)
-            }
+            thumbnailCache.removeAllObjects()
             refreshAlbum()
         }
         return ok
@@ -346,15 +408,10 @@ final class GalleryStore: NSObject, ObservableObject {
 
         if ok {
             revisionMap[photo.id, default: 0] += 1
-            purgeCache(for: photo.id)
+            thumbnailCache.removeAllObjects()
             refreshAlbum()
         }
         return ok
-    }
-
-    private func purgeCache(for assetId: String) {
-        let prefix = "\(assetId)_"
-        thumbnailCache = thumbnailCache.filter { !$0.key.hasPrefix(prefix) }
     }
 
     // MARK: - Share Helpers
@@ -423,7 +480,7 @@ final class GalleryStore: NSObject, ObservableObject {
 extension GalleryStore: PHPhotoLibraryChangeObserver {
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
         Task { @MainActor [weak self] in
-            self?.refreshAlbum()
+            self?.scheduleRefresh(delayNanoseconds: 180_000_000)
         }
     }
 }

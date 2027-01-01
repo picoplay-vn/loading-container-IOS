@@ -1,5 +1,5 @@
 import AVFoundation
-import SwiftUI
+import Foundation
 import UIKit
 
 enum CameraStatus: Equatable {
@@ -10,77 +10,72 @@ enum CameraStatus: Equatable {
 
     var message: String? {
         switch self {
-        case .loading:
-            return "Đang bật camera…"
-        case .ready:
-            return nil
-        case .permissionDenied:
-            return "Không truy cập được camera. Vui lòng cho phép quyền camera trong Cài đặt."
-        case .unavailable:
-            return "Không tìm thấy camera khả dụng trên thiết bị."
+        case .loading: return "Đang khởi động camera..."
+        case .ready: return nil
+        case .permissionDenied: return "Vui lòng cấp quyền Camera trong Cài đặt để chụp ảnh"
+        case .unavailable: return "Không tìm thấy camera trên thiết bị"
         }
     }
 }
 
-final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
-    let session = AVCaptureSession()
-
-    private static let flashKey = "ppv_flash_enabled_v1"
-    private static let exposureKey = "ppv_exposure_bias_v1"
-    private static let lensKey = "ppv_camera_lens_v1"
-    private static let kelvinKey = "ppv_kelvin_wb_v1"
-
+final class CameraService: NSObject, ObservableObject {
     static let minKelvin: Float = 2500
     static let maxKelvin: Float = 8500
-    static let maxDisplayZoomCap: CGFloat = 8.0
 
-    @Published var status: CameraStatus = .loading
-    @Published var isFlashEnabled: Bool {
-        didSet { UserDefaults.standard.set(isFlashEnabled, forKey: Self.flashKey) }
-    }
-    @Published private(set) var exposureBias: Float
+    private static let exposureBiasKey = "ppv_exposure_bias_v1"
+    private static let kelvinKey = "ppv_kelvin_v1"
+
+    let session = AVCaptureSession()
+
+    @Published private(set) var status: CameraStatus = .loading
+    @Published var isFlashEnabled: Bool = false
     @Published private(set) var displayZoom: CGFloat = 1.0
     @Published private(set) var minDisplayZoom: CGFloat = 1.0
     @Published private(set) var maxDisplayZoom: CGFloat = 5.0
-    /// `nil` = Auto White Balance; giá trị (2500...8500) = chỉnh nhiệt độ màu theo Kelvin.
+    @Published private(set) var exposureBias: Float = 0.0
     @Published private(set) var colorTemperatureKelvin: Float? = nil
-    /// `true` khi thiết bị dùng virtual multi-camera không hỗ trợ khoá WB gains phần cứng (dùng CoreImage an toàn).
     @Published private(set) var usesSoftwareKelvin: Bool = false
 
-    private let sessionQueue = DispatchQueue(label: "vn.picoplay.ppvphoto.camera.session")
+    private let sessionQueue = DispatchQueue(label: "vn.picoplay.ppvphoto.camera.session", qos: .userInteractive)
     private let photoOutput = AVCapturePhotoOutput()
+
     private var currentInput: AVCaptureDeviceInput?
-    private var availableDevices: [AVCaptureDevice] = []
-    private var currentDeviceIndex: Int = 0
-    private var usesVirtualMultiCam: Bool = false
-    private var base1xZoomFactor: CGFloat = 1.0
+    private var currentDevice: AVCaptureDevice?
+    private var isConfigured: Bool = false
+    private var hasUltraWide: Bool = false
     private var videoOrientation: AVCaptureVideoOrientation = .portrait
 
-    private var photoContinuation: CheckedContinuation<UIImage?, Never>?
-    private var isConfigured = false
+    /// Hỗ trợ chụp liên tiếp nhiều tấm cùng lúc: mỗi lệnh chụp có uniqueID riêng, không bao giờ huỷ/rớt ảnh trước.
+    private var photoContinuations: [Int64: CheckedContinuation<Data?, Never>] = [:]
+    private let continuationsLock = NSLock()
 
     override init() {
-        self.isFlashEnabled = UserDefaults.standard.bool(forKey: Self.flashKey)
-        let savedExposure = UserDefaults.standard.object(forKey: Self.exposureKey) as? Float ?? 0.0
-        self.exposureBias = min(max(savedExposure, -2.5), 2.5)
-        if let savedK = UserDefaults.standard.object(forKey: Self.kelvinKey) as? Float {
-            self.colorTemperatureKelvin = min(max(savedK, Self.minKelvin), Self.maxKelvin)
-        } else {
-            self.colorTemperatureKelvin = nil
-        }
         super.init()
+        let savedBias = UserDefaults.standard.float(forKey: Self.exposureBiasKey)
+        self.exposureBias = min(max(savedBias, -2.5), 2.5)
+        if UserDefaults.standard.object(forKey: Self.kelvinKey) != nil {
+            let savedK = UserDefaults.standard.float(forKey: Self.kelvinKey)
+            if savedK >= Self.minKelvin && savedK <= Self.maxKelvin {
+                self.colorTemperatureKelvin = savedK
+            }
+        }
+        // Khởi động sớm camera ngay khi init nếu đã có quyền để mở app nhanh nhất
+        if AVCaptureDevice.authorizationStatus(for: .video) == .authorized {
+            configureAndStart()
+        }
     }
 
+    // MARK: - Session Lifecycle
+
     func start() {
-        let auth = AVCaptureDevice.authorizationStatus(for: .video)
-        switch auth {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            configureAndRun()
+            configureAndStart()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 guard let self else { return }
                 if granted {
-                    self.configureAndRun()
+                    self.configureAndStart()
                 } else {
                     DispatchQueue.main.async {
                         self.status = .permissionDenied
@@ -96,493 +91,332 @@ final class CameraService: NSObject, ObservableObject, @unchecked Sendable {
 
     func stop() {
         sessionQueue.async { [weak self] in
+            guard let self, self.session.isRunning else { return }
+            self.session.stopRunning()
+        }
+    }
+
+    private func configureAndStart() {
+        sessionQueue.async { [weak self] in
             guard let self else { return }
-            if self.session.isRunning {
-                self.session.stopRunning()
+            if !self.isConfigured {
+                self.configureSession()
+            }
+            guard self.isConfigured else { return }
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+            DispatchQueue.main.async {
+                if self.status != .ready {
+                    self.status = .ready
+                }
             }
         }
     }
+
+    private func configureSession() {
+        session.beginConfiguration()
+        session.sessionPreset = .photo
+
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera],
+            mediaType: .video,
+            position: .back
+        )
+        guard let device = discovery.devices.first ?? AVCaptureDevice.default(for: .video) else {
+            session.commitConfiguration()
+            DispatchQueue.main.async {
+                self.status = .unavailable
+            }
+            return
+        }
+
+        do {
+            let input = try AVCaptureDeviceInput(device: device)
+            if session.canAddInput(input) {
+                session.addInput(input)
+                currentInput = input
+                currentDevice = device
+            }
+        } catch {
+            session.commitConfiguration()
+            DispatchQueue.main.async {
+                self.status = .unavailable
+            }
+            return
+        }
+
+        if session.canAddOutput(photoOutput) {
+            session.addOutput(photoOutput)
+            photoOutput.isHighResolutionCaptureEnabled = true
+            // Ưu tiên tốc độ phản hồi chụp nhanh liên tiếp mà vẫn giữ độ nét cao
+            photoOutput.maxPhotoQualityPrioritization = .balanced
+        }
+
+        session.commitConfiguration()
+        isConfigured = true
+
+        configureDeviceCapabilities(for: device)
+        applyStoredExposureAndKelvin(to: device)
+    }
+
+    private func configureDeviceCapabilities(for device: AVCaptureDevice) {
+        let virtualHasUltraWide =
+            device.deviceType == .builtInTripleCamera ||
+            device.deviceType == .builtInDualWideCamera
+        let separateUltraWide = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back) != nil
+        hasUltraWide = virtualHasUltraWide || separateUltraWide
+
+        let minZoom: CGFloat = hasUltraWide ? 0.5 : 1.0
+        let maxZoom: CGFloat = min(5.0, max(2.0, device.activeFormat.videoMaxZoomFactor))
+        let supportsHardwareWB = device.isLockingWhiteBalanceWithCustomDeviceGainsSupported
+
+        if virtualHasUltraWide {
+            let baseFactor = device.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue ?? 2.0
+            try? device.lockForConfiguration()
+            device.videoZoomFactor = CGFloat(baseFactor)
+            device.unlockForConfiguration()
+        }
+
+        DispatchQueue.main.async {
+            self.minDisplayZoom = minZoom
+            self.maxDisplayZoom = maxZoom
+            self.displayZoom = 1.0
+            self.usesSoftwareKelvin = !supportsHardwareWB
+        }
+    }
+
+    private func applyStoredExposureAndKelvin(to device: AVCaptureDevice) {
+        applyExposure(exposureBias, to: device)
+        applyKelvin(colorTemperatureKelvin, to: device)
+    }
+
+    // MARK: - Orientation
 
     func updateOrientation(_ orientation: AVCaptureVideoOrientation) {
         sessionQueue.async { [weak self] in
-            guard let self else { return }
-            self.videoOrientation = orientation
-            if let connection = self.photoOutput.connection(with: .video),
-               connection.isVideoOrientationSupported {
-                connection.videoOrientation = orientation
+            self?.videoOrientation = orientation
+        }
+    }
+
+    // MARK: - Focus
+
+    func focus(at devicePoint: CGPoint) {
+        sessionQueue.async { [weak self] in
+            guard let device = self?.currentDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = devicePoint
+                    if device.isFocusModeSupported(.autoFocus) {
+                        device.focusMode = .autoFocus
+                    } else if device.isFocusModeSupported(.continuousAutoFocus) {
+                        device.focusMode = .continuousAutoFocus
+                    }
+                }
+                if device.isExposurePointOfInterestSupported {
+                    device.exposurePointOfInterest = devicePoint
+                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
+                }
+                device.unlockForConfiguration()
+            } catch {
+                // Ignore transient configuration lock error
             }
         }
     }
 
-    // MARK: - Quick Lens Switch (1x <-> 0.5x)
+    // MARK: - Zoom & Lens Switching
+
+    func setDisplayZoom(_ zoom: CGFloat) {
+        let clamped = min(max(zoom, minDisplayZoom), maxDisplayZoom)
+        if abs(displayZoom - clamped) >= 0.005 {
+            DispatchQueue.main.async {
+                self.displayZoom = clamped
+            }
+        }
+
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            let virtualHasUltraWide =
+                device.deviceType == .builtInTripleCamera ||
+                device.deviceType == .builtInDualWideCamera
+
+            if virtualHasUltraWide {
+                let switchFactor = CGFloat(device.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue ?? 2.0)
+                let hardwareZoom = max(
+                    device.minAvailableVideoZoomFactor,
+                    min(clamped * switchFactor, device.activeFormat.videoMaxZoomFactor)
+                )
+                try? device.lockForConfiguration()
+                device.videoZoomFactor = hardwareZoom
+                device.unlockForConfiguration()
+            } else {
+                let hardwareZoom = max(
+                    device.minAvailableVideoZoomFactor,
+                    min(max(1.0, clamped), device.activeFormat.videoMaxZoomFactor)
+                )
+                try? device.lockForConfiguration()
+                device.videoZoomFactor = hardwareZoom
+                device.unlockForConfiguration()
+            }
+        }
+    }
 
     func switchCamera(completion: @escaping (String?) -> Void) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-
-            // Trên máy hỗ trợ virtual multi-camera (có sẵn 0.5x + 1x): chuyển mượt giữa 1x và 0.5x không chớp đen
-            if self.usesVirtualMultiCam, let device = self.currentInput?.device, self.minDisplayZoom <= 0.55 {
-                let targetDisplay: CGFloat = (self.displayZoom < 0.75) ? 1.0 : self.minDisplayZoom
-                let targetRaw = self.rawZoomFactor(forDisplayZoom: targetDisplay, device: device)
-                do {
-                    try device.lockForConfiguration()
-                    device.cancelVideoZoomRamp()
-                    device.videoZoomFactor = targetRaw
-                    device.unlockForConfiguration()
-                } catch {
-                    // Ignore lock error
-                }
-                let isUltra = targetDisplay < 0.75
-                UserDefaults.standard.set(isUltra ? "ultraWide" : "wide", forKey: Self.lensKey)
-                let label = isUltra ? "Camera góc rộng (0.5x)" : "Camera 1x"
-                DispatchQueue.main.async {
-                    self.displayZoom = targetDisplay
-                    completion(label)
-                }
-                return
-            }
-
-            // Fallback: máy có 2 camera vật lý riêng biệt
-            if self.availableDevices.isEmpty {
-                self.discoverDiscreteDevices()
-            }
-            guard self.availableDevices.count >= 2 else {
+            guard self.hasUltraWide else {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
 
-            let nextIndex = (self.currentDeviceIndex + 1) % self.availableDevices.count
-            let nextDevice = self.availableDevices[nextIndex]
+            let targetZoom: CGFloat = self.displayZoom < 0.75 ? 1.0 : 0.5
+            let label = targetZoom < 0.75 ? "Ống kính góc rộng 0.5x" : "Ống kính tiêu chuẩn 1x"
 
-            do {
-                let newInput = try AVCaptureDeviceInput(device: nextDevice)
-                self.session.beginConfiguration()
-                if let existing = self.currentInput {
-                    self.session.removeInput(existing)
-                }
-                if self.session.canAddInput(newInput) {
-                    self.session.addInput(newInput)
-                    self.currentInput = newInput
-                    self.currentDeviceIndex = nextIndex
-                    self.base1xZoomFactor = 1.0
-                    self.configureContinuousModes(for: nextDevice)
-                    self.savePreferredLens(for: nextDevice)
-                } else if let existing = self.currentInput, self.session.canAddInput(existing) {
-                    self.session.addInput(existing)
-                }
-                if let connection = self.photoOutput.connection(with: .video),
-                   connection.isVideoOrientationSupported {
-                    connection.videoOrientation = self.videoOrientation
-                }
-                self.session.commitConfiguration()
-
-                let isUltra = nextDevice.deviceType == .builtInUltraWideCamera
-                let newMin: CGFloat = isUltra ? 0.5 : 1.0
-                let newMax = min(nextDevice.activeFormat.videoMaxZoomFactor * newMin, Self.maxDisplayZoomCap)
-                let label = self.friendlyLabel(for: nextDevice)
-                DispatchQueue.main.async {
-                    self.minDisplayZoom = newMin
-                    self.maxDisplayZoom = max(newMin, newMax)
-                    self.displayZoom = newMin
-                    completion(label)
-                }
-            } catch {
-                DispatchQueue.main.async { completion(nil) }
+            if let device = self.currentDevice,
+               (device.deviceType == .builtInTripleCamera || device.deviceType == .builtInDualWideCamera) {
+                self.setDisplayZoom(targetZoom)
+                DispatchQueue.main.async { completion(label) }
+                return
             }
-        }
-    }
 
-    // MARK: - Smooth Zoom (Curved Dial + 2-Finger Pinch)
+            let desiredType: AVCaptureDevice.DeviceType = targetZoom < 0.75
+                ? .builtInUltraWideCamera
+                : .builtInWideAngleCamera
 
-    func setDisplayZoom(_ targetDisplay: CGFloat) {
-        let clampedDisplay = min(max(targetDisplay, minDisplayZoom), maxDisplayZoom)
-        if abs(clampedDisplay - displayZoom) < 0.005 { return }
-        if Thread.isMainThread {
-            self.displayZoom = clampedDisplay
-        } else {
+            guard let newDevice = AVCaptureDevice.default(desiredType, for: .video, position: .back),
+                  let newInput = try? AVCaptureDeviceInput(device: newDevice) else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+
+            self.session.beginConfiguration()
+            if let oldInput = self.currentInput {
+                self.session.removeInput(oldInput)
+            }
+            if self.session.canAddInput(newInput) {
+                self.session.addInput(newInput)
+                self.currentInput = newInput
+                self.currentDevice = newDevice
+            }
+            self.session.commitConfiguration()
+
+            self.applyStoredExposureAndKelvin(to: newDevice)
             DispatchQueue.main.async {
-                self.displayZoom = clampedDisplay
-            }
-        }
-
-        sessionQueue.async { [weak self] in
-            guard let self, let device = self.currentInput?.device else { return }
-            let rawFactor = self.rawZoomFactor(forDisplayZoom: clampedDisplay, device: device)
-            do {
-                try device.lockForConfiguration()
-                device.cancelVideoZoomRamp()
-                device.videoZoomFactor = rawFactor
-                device.unlockForConfiguration()
-            } catch {
-                // Ignore lock failure
+                self.displayZoom = targetZoom
+                completion(label)
             }
         }
     }
 
-    private func rawZoomFactor(forDisplayZoom display: CGFloat, device: AVCaptureDevice) -> CGFloat {
-        let desiredRaw: CGFloat
-        if usesVirtualMultiCam {
-            desiredRaw = display * base1xZoomFactor
-        } else if device.deviceType == .builtInUltraWideCamera {
-            desiredRaw = display / 0.5
-        } else {
-            desiredRaw = display
-        }
-        let minRaw = device.minAvailableVideoZoomFactor
-        let maxRaw = min(device.maxAvailableVideoZoomFactor, device.activeFormat.videoMaxZoomFactor)
-        return min(max(desiredRaw, minRaw), maxRaw)
-    }
-
-    // MARK: - Exposure Bias (EV)
+    // MARK: - Exposure Bias & White Balance (Kelvin)
 
     func setExposureBias(_ bias: Float, persist: Bool) {
-        let clampedInput = min(max(bias, -2.5), 2.5)
-        let changed = abs(clampedInput - exposureBias) >= 0.02
-        if Thread.isMainThread {
-            self.exposureBias = clampedInput
-        } else {
-            DispatchQueue.main.async {
-                self.exposureBias = clampedInput
-            }
+        let clamped = min(max(bias, -2.5), 2.5)
+        DispatchQueue.main.async {
+            self.exposureBias = clamped
         }
         if persist {
-            UserDefaults.standard.set(clampedInput, forKey: Self.exposureKey)
+            UserDefaults.standard.set(clamped, forKey: Self.exposureBiasKey)
         }
-        guard changed || persist else { return }
-        applyExposureBias(clampedInput)
-    }
-
-    func applyExposureBias(_ bias: Float) {
         sessionQueue.async { [weak self] in
-            guard let device = self?.currentInput?.device else { return }
-            let clamped = min(max(bias, device.minExposureTargetBias), device.maxExposureTargetBias)
-            do {
-                try device.lockForConfiguration()
-                if device.isExposureModeSupported(.continuousAutoExposure) && device.exposureMode != .continuousAutoExposure {
-                    device.exposureMode = .continuousAutoExposure
-                }
-                device.setExposureTargetBias(clamped, completionHandler: nil)
-                device.unlockForConfiguration()
-            } catch {
-                // Ignore lock failure
-            }
+            guard let device = self?.currentDevice else { return }
+            self?.applyExposure(clamped, to: device)
         }
     }
 
-    // MARK: - Color Temperature (Kelvin White Balance)
+    private func applyExposure(_ bias: Float, to device: AVCaptureDevice) {
+        let clamped = min(max(bias, device.minExposureTargetBias), device.maxExposureTargetBias)
+        do {
+            try device.lockForConfiguration()
+            device.setExposureTargetBias(clamped, completionHandler: nil)
+            device.unlockForConfiguration()
+        } catch {
+            // Ignore
+        }
+    }
 
     func setColorTemperature(_ kelvin: Float?, persist: Bool) {
-        let normalized: Float? = kelvin.map { min(max($0, Self.minKelvin), Self.maxKelvin) }
-        if Thread.isMainThread {
-            self.colorTemperatureKelvin = normalized
-        } else {
-            DispatchQueue.main.async {
-                self.colorTemperatureKelvin = normalized
-            }
+        let clamped = kelvin.map { min(max($0, Self.minKelvin), Self.maxKelvin) }
+        DispatchQueue.main.async {
+            self.colorTemperatureKelvin = clamped
         }
         if persist {
-            if let normalized {
-                UserDefaults.standard.set(normalized, forKey: Self.kelvinKey)
+            if let clamped {
+                UserDefaults.standard.set(clamped, forKey: Self.kelvinKey)
             } else {
                 UserDefaults.standard.removeObject(forKey: Self.kelvinKey)
             }
         }
-        applyColorTemperature(normalized)
+        sessionQueue.async { [weak self] in
+            guard let device = self?.currentDevice else { return }
+            self?.applyKelvin(clamped, to: device)
+        }
     }
 
-    private func applyColorTemperature(_ kelvin: Float?) {
-        sessionQueue.async { [weak self] in
-            guard let self, let device = self.currentInput?.device else { return }
-            let supportsCustomGains =
-                device.isLockingWhiteBalanceWithCustomDeviceGainsSupported &&
-                device.isWhiteBalanceModeSupported(.locked) &&
-                device.maxWhiteBalanceGain > 1.01
-
-            DispatchQueue.main.async {
-                self.usesSoftwareKelvin = !supportsCustomGains
-            }
-
-            do {
-                try device.lockForConfiguration()
-                if let kelvin, supportsCustomGains {
+    private func applyKelvin(_ kelvin: Float?, to device: AVCaptureDevice) {
+        do {
+            try device.lockForConfiguration()
+            if let kelvin {
+                if device.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
                     let tempAndTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(
                         temperature: kelvin,
                         tint: 0
                     )
-                    let rawGains = device.deviceWhiteBalanceGains(for: tempAndTint)
-                    if let safeGains = Self.safeWhiteBalanceGains(rawGains, for: device) {
-                        device.setWhiteBalanceModeLocked(with: safeGains, completionHandler: nil)
-                    } else if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
-                        device.whiteBalanceMode = .continuousAutoWhiteBalance
-                    }
-                } else if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
-                    device.whiteBalanceMode = .continuousAutoWhiteBalance
-                }
-                device.unlockForConfiguration()
-            } catch {
-                // Ignore lock failure
-            }
-        }
-    }
-
-    private static func safeWhiteBalanceGains(
-        _ gains: AVCaptureDevice.WhiteBalanceGains,
-        for device: AVCaptureDevice
-    ) -> AVCaptureDevice.WhiteBalanceGains? {
-        guard gains.redGain.isFinite, gains.greenGain.isFinite, gains.blueGain.isFinite else {
-            return nil
-        }
-        let maxGain = device.maxWhiteBalanceGain - 0.01
-        guard maxGain >= 1.0 else { return nil }
-        return AVCaptureDevice.WhiteBalanceGains(
-            redGain: min(max(gains.redGain, 1.0), maxGain),
-            greenGain: min(max(gains.greenGain, 1.0), maxGain),
-            blueGain: min(max(gains.blueGain, 1.0), maxGain)
-        )
-    }
-
-    // MARK: - Focus & Capture
-
-    func focus(at devicePoint: CGPoint) {
-        sessionQueue.async { [weak self] in
-            guard let device = self?.currentInput?.device else { return }
-            do {
-                try device.lockForConfiguration()
-                if device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.continuousAutoFocus) {
-                    device.focusPointOfInterest = devicePoint
-                    device.focusMode = .continuousAutoFocus
-                }
-                if device.isExposurePointOfInterestSupported && device.isExposureModeSupported(.continuousAutoExposure) {
-                    device.exposurePointOfInterest = devicePoint
-                    device.exposureMode = .continuousAutoExposure
-                }
-                device.unlockForConfiguration()
-            } catch {
-                // Ignore lock failure
-            }
-        }
-    }
-
-    func capturePhoto() async -> UIImage? {
-        await withCheckedContinuation { continuation in
-            sessionQueue.async { [weak self] in
-                guard let self, self.session.isRunning else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                if self.photoContinuation != nil {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                self.photoContinuation = continuation
-
-                if let connection = self.photoOutput.connection(with: .video) {
-                    if connection.isVideoOrientationSupported {
-                        connection.videoOrientation = self.videoOrientation
-                    }
-                    if connection.isVideoMirroringSupported {
-                        connection.isVideoMirrored = (self.currentInput?.device.position == .front)
-                    }
-                }
-
-                let settings = AVCapturePhotoSettings()
-                if self.isFlashEnabled && self.photoOutput.supportedFlashModes.contains(.on) {
-                    settings.flashMode = .on
-                } else {
-                    settings.flashMode = .off
-                }
-                self.photoOutput.capturePhoto(with: settings, delegate: self)
-            }
-        }
-    }
-
-    // MARK: - Private Setup
-
-    private func discoverPreferredBackCamera() -> AVCaptureDevice? {
-        // Ưu tiên virtual multi-camera để zoom mượt liên tục 0.5x <-> 1x <-> 5x+
-        let virtualTypes: [AVCaptureDevice.DeviceType] = [
-            .builtInTripleCamera,
-            .builtInDualWideCamera
-        ]
-        let virtualDiscovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: virtualTypes,
-            mediaType: .video,
-            position: .back
-        )
-        if let multiCam = virtualDiscovery.devices.first {
-            self.usesVirtualMultiCam = true
-            let switchFactors = multiCam.virtualDeviceSwitchOverVideoZoomFactors
-            if let firstSwitch = switchFactors.first {
-                self.base1xZoomFactor = max(1.0, CGFloat(truncating: firstSwitch))
-            } else {
-                self.base1xZoomFactor = 2.0
-            }
-            return multiCam
-        }
-
-        // Fallback về camera vật lý
-        self.usesVirtualMultiCam = false
-        self.base1xZoomFactor = 1.0
-        self.discoverDiscreteDevices()
-        let preferredIdx = self.preferredInitialDeviceIndex()
-        guard self.availableDevices.indices.contains(preferredIdx) else { return nil }
-        self.currentDeviceIndex = preferredIdx
-        return self.availableDevices[preferredIdx]
-    }
-
-    private func discoverDiscreteDevices() {
-        let types: [AVCaptureDevice.DeviceType] = [
-            .builtInWideAngleCamera,
-            .builtInUltraWideCamera
-        ]
-        let backDiscovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: types,
-            mediaType: .video,
-            position: .back
-        )
-        self.availableDevices = backDiscovery.devices
-    }
-
-    private func configureAndRun() {
-        sessionQueue.async { [weak self] in
-            guard let self else { return }
-            if !self.isConfigured {
-                guard let initialDevice = self.discoverPreferredBackCamera() else {
-                    DispatchQueue.main.async { self.status = .unavailable }
-                    return
-                }
-
-                do {
-                    let input = try AVCaptureDeviceInput(device: initialDevice)
-                    self.session.beginConfiguration()
-                    self.session.sessionPreset = .photo
-
-                    if self.session.canAddInput(input) {
-                        self.session.addInput(input)
-                        self.currentInput = input
-                        self.configureContinuousModes(for: initialDevice)
-                    }
-
-                    if self.session.canAddOutput(self.photoOutput) {
-                        self.session.addOutput(self.photoOutput)
-                    }
-
-                    if let connection = self.photoOutput.connection(with: .video),
-                       connection.isVideoOrientationSupported {
-                        connection.videoOrientation = self.videoOrientation
-                    }
-
-                    self.session.commitConfiguration()
-
-                    // Thiết lập giới hạn zoom và ống kính ban đầu (1x hoặc 0.5x đã lưu)
-                    let minDisp: CGFloat
-                    let maxDisp: CGFloat
-                    let startDisp: CGFloat
-
-                    if self.usesVirtualMultiCam {
-                        minDisp = initialDevice.minAvailableVideoZoomFactor / self.base1xZoomFactor
-                        let rawMax = min(initialDevice.maxAvailableVideoZoomFactor, initialDevice.activeFormat.videoMaxZoomFactor)
-                        maxDisp = min(rawMax / self.base1xZoomFactor, Self.maxDisplayZoomCap)
-                        let savedLens = UserDefaults.standard.string(forKey: Self.lensKey)
-                        startDisp = (savedLens == "ultraWide" && minDisp <= 0.55) ? minDisp : 1.0
-                    } else if initialDevice.deviceType == .builtInUltraWideCamera {
-                        minDisp = 0.5
-                        let rawMax = min(initialDevice.maxAvailableVideoZoomFactor, initialDevice.activeFormat.videoMaxZoomFactor)
-                        maxDisp = min(rawMax * 0.5, Self.maxDisplayZoomCap)
-                        startDisp = 0.5
-                    } else {
-                        minDisp = 1.0
-                        let rawMax = min(initialDevice.maxAvailableVideoZoomFactor, initialDevice.activeFormat.videoMaxZoomFactor)
-                        maxDisp = min(rawMax, Self.maxDisplayZoomCap)
-                        startDisp = 1.0
-                    }
-
-                    let rawStart = self.rawZoomFactor(forDisplayZoom: startDisp, device: initialDevice)
-                    try? initialDevice.lockForConfiguration()
-                    initialDevice.videoZoomFactor = rawStart
-                    initialDevice.unlockForConfiguration()
-
-                    DispatchQueue.main.async {
-                        self.minDisplayZoom = minDisp
-                        self.maxDisplayZoom = max(minDisp, maxDisp)
-                        self.displayZoom = startDisp
-                    }
-
-                    self.isConfigured = true
-                } catch {
-                    DispatchQueue.main.async { self.status = .unavailable }
-                    return
-                }
-            }
-
-            if !self.session.isRunning {
-                self.session.startRunning()
-            }
-
-            DispatchQueue.main.async {
-                self.status = .ready
-            }
-        }
-    }
-
-    private func configureContinuousModes(for device: AVCaptureDevice) {
-        do {
-            try device.lockForConfiguration()
-            if device.isFocusModeSupported(.continuousAutoFocus) {
-                device.focusMode = .continuousAutoFocus
-            }
-            if device.isExposureModeSupported(.continuousAutoExposure) {
-                device.exposureMode = .continuousAutoExposure
-            }
-            let clampedBias = min(max(exposureBias, device.minExposureTargetBias), device.maxExposureTargetBias)
-            device.setExposureTargetBias(clampedBias, completionHandler: nil)
-
-            let supportsCustomGains =
-                device.isLockingWhiteBalanceWithCustomDeviceGainsSupported &&
-                device.isWhiteBalanceModeSupported(.locked) &&
-                device.maxWhiteBalanceGain > 1.01
-
-            DispatchQueue.main.async {
-                self.usesSoftwareKelvin = !supportsCustomGains
-            }
-
-            if let kelvin = colorTemperatureKelvin, supportsCustomGains {
-                let tempAndTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(
-                    temperature: kelvin,
-                    tint: 0
-                )
-                let rawGains = device.deviceWhiteBalanceGains(for: tempAndTint)
-                if let safeGains = Self.safeWhiteBalanceGains(rawGains, for: device) {
-                    device.setWhiteBalanceModeLocked(with: safeGains, completionHandler: nil)
+                    var gains = device.deviceWhiteBalanceGains(for: tempAndTint)
+                    let maxGain = device.maxWhiteBalanceGain
+                    gains.redGain = min(max(gains.redGain, 1.0), maxGain)
+                    gains.greenGain = min(max(gains.greenGain, 1.0), maxGain)
+                    gains.blueGain = min(max(gains.blueGain, 1.0), maxGain)
+                    device.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
                 }
             } else if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
                 device.whiteBalanceMode = .continuousAutoWhiteBalance
             }
             device.unlockForConfiguration()
         } catch {
-            // Keep defaults
+            // Ignore
         }
     }
 
-    private func preferredInitialDeviceIndex() -> Int {
-        let saved = UserDefaults.standard.string(forKey: Self.lensKey)
-        if saved == "ultraWide",
-           let idx = availableDevices.firstIndex(where: { $0.deviceType == .builtInUltraWideCamera }) {
-            return idx
+    // MARK: - Rapid-Fire Photo Capture (trả về Data gốc, hỗ trợ bấm chụp liên tiếp không rớt tấm)
+
+    func capturePhotoData() async -> Data? {
+        await withCheckedContinuation { continuation in
+            sessionQueue.async { [weak self] in
+                guard let self, self.session.isRunning else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+
+                if let connection = self.photoOutput.connection(with: .video),
+                   connection.isVideoOrientationSupported {
+                    connection.videoOrientation = self.videoOrientation
+                }
+
+                let settings = AVCapturePhotoSettings()
+                settings.photoQualityPrioritization = .balanced
+                if let device = self.currentDevice, device.hasFlash {
+                    settings.flashMode = self.isFlashEnabled ? .on : .off
+                } else {
+                    settings.flashMode = .off
+                }
+
+                let reqId = settings.uniqueID
+                self.continuationsLock.lock()
+                self.photoContinuations[reqId] = continuation
+                self.continuationsLock.unlock()
+
+                self.photoOutput.capturePhoto(with: settings, delegate: self)
+            }
         }
-        return 0
     }
 
-    private func savePreferredLens(for device: AVCaptureDevice) {
-        let value = device.deviceType == .builtInUltraWideCamera ? "ultraWide" : "wide"
-        UserDefaults.standard.set(value, forKey: Self.lensKey)
-    }
-
-    private func friendlyLabel(for device: AVCaptureDevice) -> String {
-        if device.deviceType == .builtInUltraWideCamera {
-            return "Camera góc rộng (0.5x)"
-        }
-        return "Camera 1x"
+    func capturePhoto() async -> UIImage? {
+        guard let data = await capturePhotoData() else { return nil }
+        return UIImage(data: data)
     }
 }
 
@@ -592,18 +426,15 @@ extension CameraService: AVCapturePhotoCaptureDelegate {
         didFinishProcessingPhoto photo: AVCapturePhoto,
         error: Error?
     ) {
-        let image: UIImage?
-        if error == nil, let data = photo.fileDataRepresentation() {
-            image = UIImage(data: data)
-        } else {
-            image = nil
-        }
+        let reqId = photo.resolvedSettings.uniqueID
+        continuationsLock.lock()
+        let cont = photoContinuations.removeValue(forKey: reqId)
+        continuationsLock.unlock()
 
-        sessionQueue.async { [weak self] in
-            guard let self else { return }
-            let cont = self.photoContinuation
-            self.photoContinuation = nil
-            cont?.resume(returning: image)
+        guard error == nil, let data = photo.fileDataRepresentation() else {
+            cont?.resume(returning: nil)
+            return
         }
+        cont?.resume(returning: data)
     }
 }

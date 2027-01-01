@@ -133,7 +133,7 @@ struct UploadReviewModalView: View {
             }
             .background(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(Color(hex: 0x18181B, opacity: 0.97))
+                    .fill(Color.black)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
