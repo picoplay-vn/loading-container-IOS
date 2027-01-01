@@ -20,7 +20,15 @@ jobs:
 
       - name: Select Xcode 16
         run: |
-          if [ -d "/Applications/Xcode_16.2.app" ]; then
+          CURRENT_VER=$(xcodebuild -version 2>/dev/null | head -n 1 || true)
+          echo "Default Xcode: $CURRENT_VER"
+          if echo "$CURRENT_VER" | grep -qE "Xcode 16\."; then
+            echo "Using default Xcode 16 with pre-installed runtimes"
+          elif [ -d "/Applications/Xcode_16.4.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          elif [ -d "/Applications/Xcode_16.3.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_16.3.app/Contents/Developer
+          elif [ -d "/Applications/Xcode_16.2.app" ]; then
             sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer
           elif [ -d "/Applications/Xcode_16.1.app" ]; then
             sudo xcode-select -s /Applications/Xcode_16.1.app/Contents/Developer
@@ -28,6 +36,58 @@ jobs:
             sudo xcode-select -s /Applications/Xcode_16.0.app/Contents/Developer
           fi
           xcodebuild -version
+
+      - name: Verify and repair asset catalog PNGs
+        run: |
+          python3 - <<'PY'
+          import base64, os, struct, zlib
+
+          assets = [
+              (
+                  "PPVPhoto/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
+                  ".github/assets-backup/AppIcon-1024.png.b64",
+              ),
+              (
+                  "PPVPhoto/Resources/Assets.xcassets/PicoPlayLogo.imageset/PicoPlayLogo.png",
+                  ".github/assets-backup/PicoPlayLogo.png.b64",
+              ),
+          ]
+
+          def is_valid_png(path):
+              try:
+                  data = open(path, "rb").read()
+                  if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+                      return False
+                  pos = 8
+                  idat = bytearray()
+                  while pos < len(data):
+                      if pos + 12 > len(data):
+                          return False
+                      ln = struct.unpack(">I", data[pos:pos+4])[0]
+                      ct = data[pos+4:pos+8]
+                      cd = data[pos+8:pos+8+ln]
+                      crc = struct.unpack(">I", data[pos+8+ln:pos+12+ln])[0]
+                      if (zlib.crc32(ct + cd) & 0xffffffff) != crc:
+                          return False
+                      if ct == b"IDAT":
+                          idat.extend(cd)
+                      pos += 12 + ln
+                  return len(zlib.decompress(bytes(idat))) > 0
+              except Exception:
+                  return False
+
+          for png_path, b64_path in assets:
+              if is_valid_png(png_path):
+                  print(f"PNG OK: {png_path}")
+              elif os.path.exists(b64_path):
+                  raw = base64.b64decode(open(b64_path, "r", encoding="ascii").read())
+                  with open(png_path, "wb") as f:
+                      f.write(raw)
+                  assert is_valid_png(png_path), f"Restored PNG still invalid: {png_path}"
+                  print(f"PNG REPAIRED from backup: {png_path} ({len(raw)} bytes)")
+              else:
+                  raise SystemExit(f"Corrupted PNG and no backup found: {png_path}")
+          PY
 
       - name: Install XcodeGen
         run: brew install xcodegen
