@@ -33,7 +33,12 @@ struct CurvedZoomDialView: View {
     }
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 6) {
+            if isExpanded {
+                curvedArcDial
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
+            }
+
             Button {
                 feedback.selectionChanged()
                 withAnimation(.easeOut(duration: 0.18)) {
@@ -61,11 +66,6 @@ struct CurvedZoomDialView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Thu phóng camera \(formattedZoom)")
-
-            if isExpanded {
-                curvedArcDial
-                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
-            }
         }
         .onDisappear {
             autoCollapseTask?.cancel()

@@ -218,8 +218,10 @@ struct BigEditOverlayView: View {
     private func clearButton(action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 16))
-                .foregroundColor(.white.opacity(0.55))
+                .font(.system(size: 20))
+                .foregroundColor(.white.opacity(0.6))
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

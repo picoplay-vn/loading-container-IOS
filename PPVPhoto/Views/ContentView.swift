@@ -455,7 +455,7 @@ struct ContentView: View {
                                 .foregroundColor(hasVal ? .white : .white.opacity(0.86))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
-                            Spacer(minLength: hasVal ? 22 : 0)
+                            Spacer(minLength: hasVal ? 28 : 0)
                         }
                         .padding(.horizontal, 12)
                         .frame(maxWidth: .infinity)
@@ -480,13 +480,14 @@ struct ContentView: View {
                             viewModel.clearField(key)
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.system(size: 10, weight: .heavy))
+                                .font(.system(size: 12.5, weight: .bold))
                                 .foregroundColor(.white)
-                                .frame(width: 22, height: 22)
+                                .frame(width: 28, height: 28)
                                 .background(Color.black.opacity(0.32))
                                 .clipShape(Circle())
+                                .contentShape(Circle())
                         }
-                        .padding(.trailing, 8)
+                        .padding(.trailing, 7)
                         .buttonStyle(.plain)
                     }
                 }
