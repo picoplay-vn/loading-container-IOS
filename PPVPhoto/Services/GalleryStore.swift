@@ -1,6 +1,8 @@
+import AVFoundation
 import Foundation
 import Photos
 import UIKit
+import Vision
 
 enum GallerySource: String, CaseIterable, Identifiable {
     case appAlbum
@@ -29,16 +31,19 @@ final class GalleryStore: NSObject, ObservableObject {
     @Published private(set) var appAlbumCount: Int = 0
     @Published private(set) var latestThumbnail: UIImage? = nil
     @Published private(set) var authorizationStatus: PHAuthorizationStatus
+    @Published private(set) var metadataMap: [String: PhotoTagMetadata] = [:]
 
     private let fileManager = FileManager.default
     private let imageManager = PHCachingImageManager()
     private let counterDateKey = "ppv_img_counter_date_v1"
     private let counterNumKey = "ppv_img_counter_num_v1"
+    private let metadataStorageKey = "ppv_asset_tag_metadata_v1"
 
     private let fetchQueue = DispatchQueue(label: "vn.picoplay.ppvphoto.gallery.fetch", qos: .userInitiated)
     private var revisionMap: [String: Int] = [:]
     private var cachedAlbumId: String? = nil
     private var refreshDebounceTask: Task<Void, Never>? = nil
+    private var legacyIndexTask: Task<Void, Never>? = nil
     private var activeRefreshGeneration: Int = 0
 
     /// NSCache tự động giải phóng khi hệ điều hành thiếu RAM (tránh văng app khi duyệt nhiều ảnh).
@@ -52,6 +57,7 @@ final class GalleryStore: NSObject, ObservableObject {
     override init() {
         self.authorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         super.init()
+        self.metadataMap = loadSavedMetadata()
         PHPhotoLibrary.shared().register(self)
         // Không gọi fetch đồng bộ ngay trên MainActor trong init() để mở app tức thì
         scheduleRefresh(delayNanoseconds: 0)
@@ -59,6 +65,7 @@ final class GalleryStore: NSObject, ObservableObject {
 
     deinit {
         refreshDebounceTask?.cancel()
+        legacyIndexTask?.cancel()
         PHPhotoLibrary.shared().unregisterChangeObserver(self)
     }
 
@@ -158,7 +165,11 @@ final class GalleryStore: NSObject, ObservableObject {
     nonisolated private static func fetchAssets(in album: PHAssetCollection?, revisions: [String: Int]) -> [AlbumPhoto] {
         guard let album else { return [] }
         let fetchOptions = PHFetchOptions()
-        fetchOptions.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        fetchOptions.predicate = NSPredicate(
+            format: "mediaType == %d || mediaType == %d",
+            PHAssetMediaType.image.rawValue,
+            PHAssetMediaType.video.rawValue
+        )
         fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
 
         let result = PHAsset.fetchAssets(in: album, options: fetchOptions)
@@ -173,10 +184,15 @@ final class GalleryStore: NSObject, ObservableObject {
 
     nonisolated private static func fetchAllAssets(revisions: [String: Int]) -> [AlbumPhoto] {
         let fetchOptions = PHFetchOptions()
+        fetchOptions.predicate = NSPredicate(
+            format: "mediaType == %d || mediaType == %d",
+            PHAssetMediaType.image.rawValue,
+            PHAssetMediaType.video.rawValue
+        )
         fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         fetchOptions.fetchLimit = allPhotosFetchLimit
 
-        let result = PHAsset.fetchAssets(with: .image, options: fetchOptions)
+        let result = PHAsset.fetchAssets(with: fetchOptions)
         var fetched: [AlbumPhoto] = []
         fetched.reserveCapacity(result.count)
         result.enumerateObjects { asset, _, _ in
@@ -283,6 +299,20 @@ final class GalleryStore: NSObject, ObservableObject {
         }
     }
 
+    func loadPlayerItem(for asset: PHAsset) async -> AVPlayerItem? {
+        guard asset.mediaType == .video else { return nil }
+        return await withCheckedContinuation { continuation in
+            let options = PHVideoRequestOptions()
+            options.version = .current
+            options.deliveryMode = .automatic
+            options.isNetworkAccessAllowed = true
+
+            PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { playerItem, _ in
+                continuation.resume(returning: playerItem)
+            }
+        }
+    }
+
     private func updateLatestThumbnail(firstAppPhoto: AlbumPhoto?) {
         guard let first = firstAppPhoto else {
             latestThumbnail = nil
@@ -307,7 +337,7 @@ final class GalleryStore: NSObject, ObservableObject {
 
     // MARK: - Save, Overwrite & Delete in PPV-Photo Album
 
-    func saveToPhotosLibrary(jpegDataList: [Data]) async -> Bool {
+    func saveToPhotosLibrary(jpegDataList: [Data], metadata: PhotoTagMetadata? = nil) async -> Bool {
         guard !jpegDataList.isEmpty else { return false }
         let currentStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         let status: PHAuthorizationStatus
@@ -321,6 +351,7 @@ final class GalleryStore: NSObject, ObservableObject {
 
         let album = await fetchOrCreateAlbum(named: Self.photosAlbumName)
 
+        var createdIds: [String] = []
         let ok: Bool = await withCheckedContinuation { continuation in
             PHPhotoLibrary.shared().performChanges({
                 var placeholders: [PHObjectPlaceholder] = []
@@ -330,6 +361,7 @@ final class GalleryStore: NSObject, ObservableObject {
                     req.addResource(with: .photo, data: data, options: nil)
                     if let placeholder = req.placeholderForCreatedAsset {
                         placeholders.append(placeholder)
+                        createdIds.append(placeholder.localIdentifier)
                     }
                 }
                 if let album, !placeholders.isEmpty,
@@ -342,7 +374,50 @@ final class GalleryStore: NSObject, ObservableObject {
         }
 
         if ok {
+            if let metadata, !createdIds.isEmpty {
+                recordMetadata(metadata, for: createdIds)
+            }
             // Debounce refresh để chụp liên tiếp nhiều tấm không kích hoạt fetch thừa liên tục
+            scheduleRefresh(delayNanoseconds: 180_000_000)
+        }
+        return ok
+    }
+
+    /// Lưu video đã quay vào đúng album "PPV-Photo" do app tạo.
+    func saveVideoToPhotosLibrary(videoURL: URL, metadata: PhotoTagMetadata? = nil) async -> Bool {
+        let currentStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        let status: PHAuthorizationStatus
+        if currentStatus == .authorized || currentStatus == .limited {
+            status = currentStatus
+        } else {
+            status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        }
+        authorizationStatus = status
+        guard status == .authorized || status == .limited else { return false }
+
+        let album = await fetchOrCreateAlbum(named: Self.photosAlbumName)
+
+        var createdId: String? = nil
+        let ok: Bool = await withCheckedContinuation { continuation in
+            PHPhotoLibrary.shared().performChanges({
+                let req = PHAssetCreationRequest.forAsset()
+                req.addResource(with: .video, fileURL: videoURL, options: nil)
+                if let placeholder = req.placeholderForCreatedAsset {
+                    createdId = placeholder.localIdentifier
+                    if let album,
+                       let albumChangeReq = PHAssetCollectionChangeRequest(for: album) {
+                        albumChangeReq.addAssets([placeholder] as NSArray)
+                    }
+                }
+            }) { success, _ in
+                continuation.resume(returning: success)
+            }
+        }
+
+        if ok {
+            if let metadata, let createdId {
+                recordMetadata(metadata, for: [createdId])
+            }
             scheduleRefresh(delayNanoseconds: 180_000_000)
         }
         return ok
@@ -351,6 +426,7 @@ final class GalleryStore: NSObject, ObservableObject {
     func deleteAssets(_ targetPhotos: [AlbumPhoto]) async -> Bool {
         guard !targetPhotos.isEmpty else { return false }
         let assets = targetPhotos.map(\.asset)
+        let deletedIds = targetPhotos.map(\.id)
         let ok: Bool = await withCheckedContinuation { continuation in
             PHPhotoLibrary.shared().performChanges({
                 PHAssetChangeRequest.deleteAssets(assets as NSArray)
@@ -359,10 +435,300 @@ final class GalleryStore: NSObject, ObservableObject {
             }
         }
         if ok {
+            removeMetadata(for: deletedIds)
             thumbnailCache.removeAllObjects()
             refreshAlbum()
         }
         return ok
+    }
+
+    // MARK: - Tag Metadata Index, Filtering & Search
+
+    func metadata(for photo: AlbumPhoto) -> PhotoTagMetadata? {
+        metadataMap[photo.id]
+    }
+
+    func distinctValues(for category: GalleryFilterCategory, in photos: [AlbumPhoto]) -> [String] {
+        guard category != .all else { return [] }
+        var seen: Set<String> = []
+        var values: [String] = []
+
+        for photo in photos {
+            guard let meta = metadataMap[photo.id] else { continue }
+            let rawValue: String
+            switch category {
+            case .all:
+                rawValue = ""
+            case .container:
+                rawValue = meta.containerDisplay
+            case .item:
+                rawValue = meta.item
+            case .project:
+                rawValue = meta.project
+            }
+            let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let normKey = Self.normalizeSearchText(trimmed)
+            if seen.insert(normKey).inserted {
+                values.append(trimmed)
+            }
+        }
+        return values
+    }
+
+    func matches(
+        photo: AlbumPhoto,
+        category: GalleryFilterCategory,
+        selectedValue: String?,
+        query: String
+    ) -> Bool {
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasQuery = !trimmedQuery.isEmpty
+
+        if category == .all && !hasQuery {
+            return true
+        }
+
+        guard let meta = metadataMap[photo.id], !meta.isEmpty else {
+            return false
+        }
+
+        // 1. Lọc theo nhóm (Container / Item / Dự án) & giá trị chọn nhanh
+        let normSelected = selectedValue.map(Self.normalizeSearchText)
+        switch category {
+        case .all:
+            break
+        case .container:
+            guard meta.hasContainer else { return false }
+            if let normSelected, !normSelected.isEmpty {
+                let normContainer = Self.normalizeSearchText(meta.containerNo)
+                let normSeal = Self.normalizeSearchText(meta.sealNo)
+                guard normContainer == normSelected || normSeal == normSelected else { return false }
+            }
+        case .item:
+            guard meta.hasItem else { return false }
+            if let normSelected, !normSelected.isEmpty {
+                guard Self.normalizeSearchText(meta.item) == normSelected else { return false }
+            }
+        case .project:
+            guard meta.hasProject else { return false }
+            if let normSelected, !normSelected.isEmpty {
+                guard Self.normalizeSearchText(meta.project) == normSelected else { return false }
+            }
+        }
+
+        // 2. Tìm kiếm theo từ khoá (không phân biệt hoa thường & dấu tiếng Việt)
+        if hasQuery {
+            let normQuery = Self.normalizeSearchText(trimmedQuery)
+            let haystack: [String]
+            switch category {
+            case .all:
+                haystack = [meta.containerNo, meta.sealNo, meta.item, meta.project, meta.shipment, meta.package]
+            case .container:
+                haystack = [meta.containerNo, meta.sealNo]
+            case .item:
+                haystack = [meta.item]
+            case .project:
+                haystack = [meta.project]
+            }
+            let matched = haystack.contains { field in
+                !field.isEmpty && Self.normalizeSearchText(field).contains(normQuery)
+            }
+            if !matched { return false }
+        }
+
+        return true
+    }
+
+    /// Tự động đọc chữ watermark ở mép dưới cho các ảnh cũ đã chụp trước khi cập nhật
+    /// (chạy nền 1 lần duy nhất rồi lưu cache mãi mãi, không ảnh hưởng tốc độ chụp hay cuộn).
+    func indexMissingAlbumMetadataIfNeeded() {
+        guard activeSource == .appAlbum, hasPhotoAccess else { return }
+        let unindexed = items.filter { !$0.isVideo && metadataMap[$0.id] == nil }
+        guard !unindexed.isEmpty else { return }
+
+        legacyIndexTask?.cancel()
+        let batch = Array(unindexed.prefix(60))
+        legacyIndexTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            var newlyIndexed: [String: PhotoTagMetadata] = [:]
+
+            for photo in batch {
+                if Task.isCancelled { return }
+                let parsed = await Self.extractWatermarkMetadata(from: photo.asset)
+                newlyIndexed[photo.id] = parsed
+                // Cập nhật dần từng nhóm nhỏ để kết quả lọc hiện ngay
+                if newlyIndexed.count >= 6 {
+                    let chunk = newlyIndexed
+                    newlyIndexed.removeAll(keepingCapacity: true)
+                    await MainActor.run {
+                        self.mergeIndexedMetadata(chunk)
+                    }
+                }
+            }
+
+            if !newlyIndexed.isEmpty, !Task.isCancelled {
+                let remaining = newlyIndexed
+                await MainActor.run {
+                    self.mergeIndexedMetadata(remaining)
+                }
+            }
+        }
+    }
+
+    private func recordMetadata(_ metadata: PhotoTagMetadata, for assetIds: [String]) {
+        for id in assetIds {
+            metadataMap[id] = metadata
+        }
+        persistMetadata()
+    }
+
+    private func mergeIndexedMetadata(_ entries: [String: PhotoTagMetadata]) {
+        var changed = false
+        for (id, meta) in entries where metadataMap[id] == nil {
+            metadataMap[id] = meta
+            changed = true
+        }
+        if changed {
+            persistMetadata()
+        }
+    }
+
+    private func removeMetadata(for assetIds: [String]) {
+        var changed = false
+        for id in assetIds {
+            if metadataMap.removeValue(forKey: id) != nil {
+                changed = true
+            }
+        }
+        if changed {
+            persistMetadata()
+        }
+    }
+
+    private func loadSavedMetadata() -> [String: PhotoTagMetadata] {
+        guard let data = UserDefaults.standard.data(forKey: metadataStorageKey),
+              let decoded = try? JSONDecoder().decode([String: PhotoTagMetadata].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func persistMetadata() {
+        if let data = try? JSONEncoder().encode(metadataMap) {
+            UserDefaults.standard.set(data, forKey: metadataStorageKey)
+        }
+    }
+
+    private static func normalizeSearchText(_ text: String) -> String {
+        text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+    }
+
+    nonisolated private static func extractWatermarkMetadata(from asset: PHAsset) async -> PhotoTagMetadata {
+        let image: UIImage? = await withCheckedContinuation { continuation in
+            let options = PHImageRequestOptions()
+            options.version = .current
+            options.deliveryMode = .highQualityFormat
+            options.resizeMode = .fast
+            options.isNetworkAccessAllowed = false
+
+            let lock = NSLock()
+            var hasResumed = false
+
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: 960, height: 960),
+                contentMode: .aspectFit,
+                options: options
+            ) { img, info in
+                let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                if isDegraded { return }
+                lock.lock()
+                let shouldResume = !hasResumed
+                hasResumed = true
+                lock.unlock()
+                if shouldResume {
+                    continuation.resume(returning: img)
+                }
+            }
+        }
+
+        guard let cgImg = image?.normalizedUp().cgImage else {
+            return PhotoTagMetadata()
+        }
+
+        // Chỉ quét dải 26% đáy ảnh nơi đóng dấu chữ Watermark -> siêu nhanh & chính xác
+        let stripH = max(1, Int(Double(cgImg.height) * 0.28))
+        let cropRect = CGRect(x: 0, y: cgImg.height - stripH, width: cgImg.width, height: stripH)
+        let targetCG = cgImg.cropping(to: cropRect) ?? cgImg
+
+        let lines: [String] = await Task.detached(priority: .utility) {
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .fast
+            request.usesLanguageCorrection = false
+            let handler = VNImageRequestHandler(cgImage: targetCG, options: [:])
+            do {
+                try handler.perform([request])
+                let obs = request.results ?? []
+                return obs.compactMap { $0.topCandidates(1).first?.string }
+            } catch {
+                return []
+            }
+        }.value
+
+        return parseWatermarkLines(lines)
+    }
+
+    nonisolated private static func parseWatermarkLines(_ lines: [String]) -> PhotoTagMetadata {
+        var meta = PhotoTagMetadata()
+
+        func extractAfterColon(_ line: String, prefixes: [String]) -> String? {
+            let lower = line.lowercased()
+            for prefix in prefixes {
+                if let range = lower.range(of: prefix) {
+                    var rest = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if rest.hasPrefix(":") {
+                        rest = String(rest.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    // Cắt phần nhãn tiếp theo nếu OCR gộp 2 cột cùng dòng
+                    let stopMarkers = ["project :", "project:", "container no", "cont no", "seal no", "shipment", "package", "time :", "time:", "item :", "item:"]
+                    let restLower = rest.lowercased()
+                    for marker in stopMarkers {
+                        if let stopRange = restLower.range(of: marker) {
+                            rest = String(rest[..<stopRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                            break
+                        }
+                    }
+                    if !rest.isEmpty { return rest }
+                }
+            }
+            return nil
+        }
+
+        for line in lines {
+            if meta.containerNo.isEmpty, let val = extractAfterColon(line, prefixes: ["container no", "cont no", "container"]) {
+                meta.containerNo = val
+            }
+            if meta.sealNo.isEmpty, let val = extractAfterColon(line, prefixes: ["seal no", "seal"]) {
+                meta.sealNo = val
+            }
+            if meta.item.isEmpty, let val = extractAfterColon(line, prefixes: ["item"]) {
+                meta.item = val
+            }
+            if meta.project.isEmpty, let val = extractAfterColon(line, prefixes: ["project"]) {
+                meta.project = val
+            }
+            if meta.shipment.isEmpty, let val = extractAfterColon(line, prefixes: ["shipment"]) {
+                meta.shipment = val
+            }
+            if meta.package.isEmpty, let val = extractAfterColon(line, prefixes: ["package"]) {
+                meta.package = val
+            }
+        }
+
+        return meta
     }
 
     /// Lưu đè ảnh đã chỉnh sửa trực tiếp lên ảnh gốc (`PHAsset`) trong album PPV-Photo.
@@ -417,14 +783,54 @@ final class GalleryStore: NSObject, ObservableObject {
     // MARK: - Share Helpers
 
     func prepareShareURLs(for targetPhotos: [AlbumPhoto]) async -> [URL] {
-        var dataList: [(Data, Date)] = []
-        for photo in targetPhotos {
-            if let image = await loadFullImage(for: photo.asset),
-               let data = image.jpegData(compressionQuality: 0.95) {
-                dataList.append((data, photo.creationDate))
+        let tmpDir = fileManager.temporaryDirectory.appendingPathComponent("PPVShare", isDirectory: true)
+        try? fileManager.removeItem(at: tmpDir)
+        try? fileManager.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        var urls: [URL] = []
+        for item in targetPhotos {
+            if item.isVideo {
+                let ext = videoFileExtension(for: item.asset)
+                let fileName = makeFileName(for: item.creationDate, prefix: "vid", ext: ext)
+                let dest = tmpDir.appendingPathComponent(fileName)
+                if await exportVideoAsset(item.asset, to: dest) {
+                    urls.append(dest)
+                }
+            } else if let image = await loadFullImage(for: item.asset),
+                      let data = image.jpegData(compressionQuality: 0.95) {
+                let fileName = makeFileName(for: item.creationDate, prefix: "img", ext: "jpg")
+                let dest = tmpDir.appendingPathComponent(fileName)
+                if (try? data.write(to: dest, options: .atomic)) != nil {
+                    urls.append(dest)
+                }
             }
         }
-        return writeShareFiles(dataList)
+        return urls
+    }
+
+    private func videoFileExtension(for asset: PHAsset) -> String {
+        let resources = PHAssetResource.assetResources(for: asset)
+        if let res = resources.first(where: { $0.type == .video || $0.type == .fullSizeVideo }) {
+            let ext = (res.originalFilename as NSString).pathExtension.lowercased()
+            if !ext.isEmpty { return ext }
+        }
+        return "mp4"
+    }
+
+    private func exportVideoAsset(_ asset: PHAsset, to destURL: URL) async -> Bool {
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let resource = resources.first(where: { $0.type == .fullSizeVideo })
+                ?? resources.first(where: { $0.type == .video }) else {
+            return false
+        }
+        try? fileManager.removeItem(at: destURL)
+        return await withCheckedContinuation { continuation in
+            let options = PHAssetResourceRequestOptions()
+            options.isNetworkAccessAllowed = true
+            PHAssetResourceManager.default().writeData(for: resource, toFile: destURL, options: options) { error in
+                continuation.resume(returning: error == nil)
+            }
+        }
     }
 
     func prepareShareURLs(from jpegDataList: [Data]) -> [URL] {
@@ -439,7 +845,7 @@ final class GalleryStore: NSObject, ObservableObject {
 
         var urls: [URL] = []
         for (data, date) in items {
-            let fileName = makeFileName(for: date)
+            let fileName = makeFileName(for: date, prefix: "img", ext: "jpg")
             let dest = tmpDir.appendingPathComponent(fileName)
             if (try? data.write(to: dest, options: .atomic)) != nil {
                 urls.append(dest)
@@ -448,13 +854,13 @@ final class GalleryStore: NSObject, ObservableObject {
         return urls
     }
 
-    private func makeFileName(for date: Date) -> String {
+    private func makeFileName(for date: Date, prefix: String = "img", ext: String = "jpg") -> String {
         let cal = Calendar.current
         let mm = String(format: "%02d", cal.component(.month, from: date))
         let dd = String(format: "%02d", cal.component(.day, from: date))
         let yy = String(format: "%02d", cal.component(.year, from: date) % 100)
         let n = nextImageNumber(for: date)
-        return "img_\(n)_\(mm)_\(dd)_\(yy).jpg"
+        return "\(prefix)_\(n)_\(mm)_\(dd)_\(yy).\(ext)"
     }
 
     private func nextImageNumber(for date: Date) -> Int {

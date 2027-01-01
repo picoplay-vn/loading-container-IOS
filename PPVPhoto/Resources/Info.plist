@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>vi</string>
 	<key>CFBundleDisplayName</key>
-	<string>PPV Photo</string>
+	<string>PPV Camera</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -23,11 +23,13 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>PPV Photo cần truy cập Camera để chụp ảnh tiến độ và đóng hàng.</string>
+	<string>PPV Camera cần truy cập Camera để chụp ảnh và quay video tiến độ, đóng hàng.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>PPV Camera cần truy cập Micro để ghi âm thanh khi quay video.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>PPV Photo cần quyền lưu ảnh đã đóng dấu vào album PPV-Photo.</string>
+	<string>PPV Camera cần quyền lưu ảnh đã đóng dấu vào album PPV-Photo.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>PPV Photo cần truy cập Thư viện ảnh để chọn ảnh đóng dấu, xem và chỉnh sửa ảnh trong album PPV-Photo.</string>
+	<string>PPV Camera cần truy cập Thư viện ảnh để chọn ảnh đóng dấu, xem và chỉnh sửa ảnh trong album PPV-Photo.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

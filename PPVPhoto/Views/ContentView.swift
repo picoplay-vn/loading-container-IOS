@@ -11,6 +11,9 @@ struct ContentView: View {
     @StateObject private var viewModel = AppViewModel()
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var activeSlider: ActiveCameraSlider = .none
+    @State private var isPressingShutter: Bool = false
+    @State private var didHoldSwitchMode: Bool = false
+    @State private var holdSwitchTask: Task<Void, Never>? = nil
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -19,7 +22,7 @@ struct ContentView: View {
                 .ignoresSafeArea()
 
             VolumeButtonShutterView(isEnabled: isVolumeShutterEnabled) {
-                viewModel.capturePhoto()
+                viewModel.handleShutterTap()
             }
             .frame(width: 1, height: 1)
 
@@ -287,6 +290,24 @@ struct ContentView: View {
                         }
                         .padding(.top, 8)
                         .padding(.leading, 8)
+                        .overlay(alignment: .top) {
+                            if viewModel.cameraService.isRecording {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(Color(hex: 0xEF4444))
+                                        .frame(width: 8, height: 8)
+                                    Text(viewModel.formattedRecordingTime)
+                                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                        .foregroundColor(.white)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.black.opacity(0.65))
+                                .clipShape(Capsule())
+                                .padding(.top, 10)
+                                .transition(.opacity)
+                            }
+                        }
                         Spacer()
 
                         // Curved Zoom Dial at bottom-center (above watermark lines)
@@ -541,24 +562,8 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            // Center: Shutter button
-            Button {
-                viewModel.capturePhoto()
-            } label: {
-                ZStack {
-                    Circle()
-                        .fill(Color.white.opacity(0.12))
-                        .frame(width: 72, height: 72)
-                    Circle()
-                        .stroke(Color.white.opacity(0.88), lineWidth: 3.5)
-                        .frame(width: 72, height: 72)
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 58, height: 58)
-                }
-            }
-            .buttonStyle(ShutterButtonStyle())
-            .accessibilityLabel("Chụp ảnh")
+            // Center: Shutter button (chạm: chụp / quay · giữ 0.45s: chuyển chế độ Chụp <-> Quay video)
+            shutterButton
 
             // Right: Quick Lens Switch (1x <-> 0.5x) + Mode Icon Toggle
             HStack(spacing: 14) {
@@ -609,12 +614,59 @@ struct ContentView: View {
         }
         .padding(.top, 2)
     }
-}
 
-private struct ShutterButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.9 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    private var shutterButton: some View {
+        let isVideo = viewModel.captureMode == .video
+        let isRecording = viewModel.cameraService.isRecording
+
+        return ZStack {
+            Circle()
+                .fill(Color.white.opacity(0.12))
+                .frame(width: 72, height: 72)
+            Circle()
+                .stroke(Color.white.opacity(0.88), lineWidth: 3.5)
+                .frame(width: 72, height: 72)
+            RoundedRectangle(cornerRadius: isRecording ? 7 : 29, style: .continuous)
+                .fill(isVideo ? Color(hex: 0xEF4444) : Color.white)
+                .frame(width: isRecording ? 26 : 58, height: isRecording ? 26 : 58)
+                .animation(.spring(response: 0.24, dampingFraction: 0.8), value: isRecording)
+                .animation(.spring(response: 0.24, dampingFraction: 0.8), value: isVideo)
+        }
+        .scaleEffect(isPressingShutter ? 0.90 : 1.0)
+        .animation(.easeOut(duration: 0.12), value: isPressingShutter)
+        .contentShape(Circle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    guard !isPressingShutter else { return }
+                    isPressingShutter = true
+                    didHoldSwitchMode = false
+                    holdSwitchTask?.cancel()
+
+                    // Giữ nút chụp 0.45s (khi không đang quay) để chuyển giữa Chụp ảnh <-> Quay video
+                    guard !viewModel.cameraService.isRecording else { return }
+                    holdSwitchTask = Task {
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            guard isPressingShutter, !viewModel.cameraService.isRecording else { return }
+                            didHoldSwitchMode = true
+                            viewModel.toggleCaptureMode()
+                        }
+                    }
+                }
+                .onEnded { _ in
+                    holdSwitchTask?.cancel()
+                    holdSwitchTask = nil
+                    let shouldFireTap = !didHoldSwitchMode
+                    isPressingShutter = false
+                    didHoldSwitchMode = false
+                    if shouldFireTap {
+                        viewModel.handleShutterTap()
+                    }
+                }
+        )
+        .accessibilityLabel(isVideo ? (isRecording ? "Dừng quay video" : "Quay video") : "Chụp ảnh")
+        .accessibilityHint("Giữ để chuyển chế độ chụp ảnh và quay video")
     }
 }

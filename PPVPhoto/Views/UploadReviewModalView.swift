@@ -195,10 +195,8 @@ private struct UploadBatchViewerOverlay: View {
 
                 TabView(selection: $currentIndex) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                        Image(uiImage: item.image)
-                            .resizable()
-                            .scaledToFit()
-                            .padding(.horizontal, 12)
+                        ZoomableImageView(image: item.image)
+                            .padding(.horizontal, 8)
                             .tag(idx)
                     }
                 }

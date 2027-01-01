@@ -41,7 +41,13 @@ final class AppViewModel: ObservableObject {
     @Published var isGallerySelectionMode: Bool = false
     @Published var selectedIds: Set<String> = []
     @Published var editingPhoto: AlbumPhoto? = nil
+    @Published var playingVideo: AlbumPhoto? = nil
     @Published var pendingPreview: PendingPreview? = nil
+
+    // Capture Mode (Photo / Video)
+    @Published var captureMode: CaptureMode = .photo
+    @Published var recordingSeconds: Int = 0
+    @Published var isSavingVideo: Bool = false
 
     // Batch Upload
     @Published var uploadBatch: [UploadBatchItem] = []
@@ -58,9 +64,11 @@ final class AppViewModel: ObservableObject {
 
     private var toastTask: Task<Void, Never>?
     private var clockTimer: Timer?
+    private var recordingTimer: Timer?
     private var lastMinuteBucket: Int = WatermarkEngine.currentMinuteBucket()
     private var cancellables: Set<AnyCancellable> = []
     private let shutterHaptic = UIImpactFeedbackGenerator(style: .medium)
+    private let modeSwitchHaptic = UIImpactFeedbackGenerator(style: .heavy)
     private let stampQueue = DispatchQueue(label: "vn.picoplay.ppvphoto.stamp", qos: .userInitiated)
     private let motionManager = CMMotionManager()
     private let motionQueue: OperationQueue = {
@@ -86,12 +94,14 @@ final class AppViewModel: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         shutterHaptic.prepare()
+        modeSwitchHaptic.prepare()
         startClockTimer()
         startOrientationMonitoring()
     }
 
     deinit {
         clockTimer?.invalidate()
+        recordingTimer?.invalidate()
         motionManager.stopAccelerometerUpdates()
     }
 
@@ -217,10 +227,15 @@ final class AppViewModel: ObservableObject {
 
     func toggleFlash() {
         cameraService.isFlashEnabled.toggle()
+        cameraService.updateTorchIfRecording()
         showToast(cameraService.isFlashEnabled ? "Flash: Bật ⚡" : "Flash: Tắt", durationSeconds: 1.2)
     }
 
     func switchCamera() {
+        guard !cameraService.isRecording else {
+            showToast("Đang quay video")
+            return
+        }
         cameraService.switchCamera { [weak self] label in
             guard let self else { return }
             if let label {
@@ -229,6 +244,122 @@ final class AppViewModel: ObservableObject {
                 self.showToast("Thiết bị không có camera góc rộng")
             }
         }
+    }
+
+    var formattedRecordingTime: String {
+        let m = recordingSeconds / 60
+        let s = recordingSeconds % 60
+        return String(format: "%02d:%02d", m, s)
+    }
+
+    /// Giữ nút chụp để chuyển qua lại giữa chế độ Chụp ảnh và Quay video.
+    func toggleCaptureMode() {
+        guard !cameraService.isRecording else { return }
+        modeSwitchHaptic.impactOccurred()
+        modeSwitchHaptic.prepare()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+            captureMode = captureMode.toggled
+        }
+        if captureMode == .video {
+            cameraService.prepareAudioForVideo()
+            showToast("Chế độ Quay video", durationSeconds: 1.3)
+        } else {
+            showToast("Chế độ Chụp ảnh", durationSeconds: 1.3)
+        }
+    }
+
+    func handleShutterTap() {
+        switch captureMode {
+        case .photo:
+            capturePhoto()
+        case .video:
+            toggleVideoRecording()
+        }
+    }
+
+    func toggleVideoRecording() {
+        if cameraService.isRecording {
+            shutterHaptic.impactOccurred()
+            shutterHaptic.prepare()
+            stopRecordingTimer()
+            cameraService.stopVideoRecording()
+            return
+        }
+
+        guard cameraService.status == .ready else {
+            showToast("Camera chưa sẵn sàng")
+            return
+        }
+
+        shutterHaptic.impactOccurred()
+        shutterHaptic.prepare()
+
+        syncClockIfNeeded()
+        let currentFields = fields
+        let currentTime = timeString
+        recordingSeconds = 0
+        startRecordingTimer()
+
+        cameraService.startVideoRecording { [weak self] rawURL in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.stopRecordingTimer()
+                self.recordingSeconds = 0
+
+                guard let rawURL else {
+                    self.showToast("Không thể quay video")
+                    return
+                }
+
+                self.isSavingVideo = true
+                self.showToast("Đang lưu video…", durationSeconds: 30)
+
+                let stampedURL = await WatermarkEngine.stampVideo(
+                    inputURL: rawURL,
+                    fields: currentFields,
+                    timeString: currentTime
+                )
+                let finalURL = stampedURL ?? rawURL
+
+                if let thumb = WatermarkEngine.videoThumbnail(from: finalURL) {
+                    self.galleryStore.updateOptimisticThumbnail(thumb)
+                }
+
+                let saved = await self.galleryStore.saveVideoToPhotosLibrary(
+                    videoURL: finalURL,
+                    metadata: PhotoTagMetadata(fields: currentFields)
+                )
+                self.isSavingVideo = false
+
+                // Dọn file tạm sau khi lưu xong vào Photos
+                try? FileManager.default.removeItem(at: rawURL)
+                if let stampedURL {
+                    try? FileManager.default.removeItem(at: stampedURL)
+                }
+
+                if saved {
+                    self.showToast("Đã lưu video vào album PPV-Photo ✓", durationSeconds: 1.8)
+                } else {
+                    self.galleryStore.refreshAlbum()
+                    self.showToast("Vui lòng cho phép quyền Lưu ảnh trong Cài đặt", durationSeconds: 1.8)
+                }
+            }
+        }
+    }
+
+    private func startRecordingTimer() {
+        recordingTimer?.invalidate()
+        recordingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.cameraService.isRecording else { return }
+                self.recordingSeconds += 1
+            }
+        }
+    }
+
+    private func stopRecordingTimer() {
+        recordingTimer?.invalidate()
+        recordingTimer = nil
     }
 
     func capturePhoto() {
@@ -274,7 +405,10 @@ final class AppViewModel: ObservableObject {
             // Cập nhật ngay ảnh nhỏ góc trái sau khi chụp xong để phản hồi tức thì khi chụp liên tiếp
             galleryStore.updateOptimisticThumbnail(result.thumbnail)
 
-            let savedToAlbum = await galleryStore.saveToPhotosLibrary(jpegDataList: [result.jpegData])
+            let savedToAlbum = await galleryStore.saveToPhotosLibrary(
+                jpegDataList: [result.jpegData],
+                metadata: PhotoTagMetadata(fields: currentFields)
+            )
             if !savedToAlbum {
                 galleryStore.refreshAlbum()
                 showToast("Vui lòng cho phép quyền Lưu ảnh trong Cài đặt", durationSeconds: 1.8)
@@ -394,12 +528,18 @@ final class AppViewModel: ObservableObject {
                     showToast("Không mở được ảnh này")
                     return
                 }
-                pendingPreview = PendingPreview(jpegData: result.jpegData, image: result.image, savedToAlbum: false)
+                pendingPreview = PendingPreview(
+                    jpegData: result.jpegData,
+                    image: result.image,
+                    savedToAlbum: false,
+                    metadata: PhotoTagMetadata(fields: currentFields)
+                )
                 return
             }
 
             var stampedItems: [UploadBatchItem] = []
             stampedItems.reserveCapacity(list.count)
+            let batchMetadata = PhotoTagMetadata(fields: currentFields)
             for (idx, item) in list.enumerated() {
                 showToast("Đang xử lý ảnh \(idx + 1)/\(list.count)…", durationSeconds: 60)
                 guard let data = try? await item.loadTransferable(type: Data.self) else {
@@ -416,7 +556,8 @@ final class AppViewModel: ObservableObject {
                         UploadBatchItem(
                             id: "u_\(Int(Date().timeIntervalSince1970 * 1000))_\(idx)",
                             jpegData: result.jpegData,
-                            image: result.image
+                            image: result.image,
+                            metadata: batchMetadata
                         )
                     )
                 }
@@ -439,6 +580,7 @@ final class AppViewModel: ObservableObject {
     func savePendingPreview() {
         guard let preview = pendingPreview else { return }
         let jpeg = preview.jpegData
+        let meta = preview.metadata
         let alreadySaved = preview.savedToAlbum
         pendingPreview = nil
         Task {
@@ -446,7 +588,7 @@ final class AppViewModel: ObservableObject {
                 showToast("Đã lưu vào album PPV-Photo ✓")
                 return
             }
-            let ok = await galleryStore.saveToPhotosLibrary(jpegDataList: [jpeg])
+            let ok = await galleryStore.saveToPhotosLibrary(jpegDataList: [jpeg], metadata: meta)
             showToast(ok ? "Đã lưu vào album PPV-Photo ✓" : "Vui lòng cho phép quyền Lưu ảnh trong Cài đặt")
         }
     }
@@ -454,11 +596,12 @@ final class AppViewModel: ObservableObject {
     func sharePendingPreview() {
         guard var preview = pendingPreview else { return }
         let jpeg = preview.jpegData
+        let meta = preview.metadata
         if !preview.savedToAlbum {
             preview.savedToAlbum = true
             pendingPreview = preview
             Task {
-                _ = await galleryStore.saveToPhotosLibrary(jpegDataList: [jpeg])
+                _ = await galleryStore.saveToPhotosLibrary(jpegDataList: [jpeg], metadata: meta)
             }
         }
         let urls = galleryStore.prepareShareURLs(from: [jpeg])
@@ -482,11 +625,12 @@ final class AppViewModel: ObservableObject {
     func confirmUploadBatch() {
         guard !uploadBatch.isEmpty else { return }
         let jpegs = uploadBatch.map(\.jpegData)
+        let meta = uploadBatch.first?.metadata
         uploadBatch = []
         uploadViewerIndex = nil
 
         Task {
-            let ok = await galleryStore.saveToPhotosLibrary(jpegDataList: jpegs)
+            let ok = await galleryStore.saveToPhotosLibrary(jpegDataList: jpegs, metadata: meta)
             showToast(
                 ok ? "Đã lưu \(jpegs.count) ảnh vào album PPV-Photo ✓" : "Vui lòng cho phép quyền Lưu ảnh trong Cài đặt"
             )
@@ -496,11 +640,12 @@ final class AppViewModel: ObservableObject {
     func shareUploadBatch() {
         guard !uploadBatch.isEmpty else { return }
         let jpegs = uploadBatch.map(\.jpegData)
+        let meta = uploadBatch.first?.metadata
         uploadBatch = []
         uploadViewerIndex = nil
 
         Task {
-            _ = await galleryStore.saveToPhotosLibrary(jpegDataList: jpegs)
+            _ = await galleryStore.saveToPhotosLibrary(jpegDataList: jpegs, metadata: meta)
         }
         let urls = galleryStore.prepareShareURLs(from: jpegs)
         guard !urls.isEmpty else { return }
@@ -516,9 +661,11 @@ final class AppViewModel: ObservableObject {
     // MARK: - Gallery Actions
 
     func openGallery() {
+        guard !cameraService.isRecording else { return }
         selectedIds = []
         isGallerySelectionMode = false
         editingPhoto = nil
+        playingVideo = nil
         galleryOpen = true
 
         Task {
@@ -534,6 +681,7 @@ final class AppViewModel: ObservableObject {
         selectedIds = []
         isGallerySelectionMode = false
         editingPhoto = nil
+        playingVideo = nil
         galleryOpen = false
     }
 
@@ -559,13 +707,15 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    func toggleSelectAll() {
-        guard !galleryStore.items.isEmpty else { return }
-        if selectedIds.count == galleryStore.items.count {
-            selectedIds = []
+    func toggleSelectAll(visibleIds: [String]? = nil) {
+        let targetIds = visibleIds ?? galleryStore.items.map(\.id)
+        guard !targetIds.isEmpty else { return }
+        let targetSet = Set(targetIds)
+        if targetSet.isSubset(of: selectedIds) {
+            selectedIds.subtract(targetSet)
         } else {
             isGallerySelectionMode = true
-            selectedIds = Set(galleryStore.items.map(\.id))
+            selectedIds.formUnion(targetSet)
         }
     }
 
@@ -581,10 +731,13 @@ final class AppViewModel: ObservableObject {
                 if let editing = editingPhoto, ids.contains(editing.id) {
                     editingPhoto = nil
                 }
+                if let playing = playingVideo, ids.contains(playing.id) {
+                    playingVideo = nil
+                }
                 if galleryStore.items.isEmpty {
                     isGallerySelectionMode = false
                 }
-                showToast("Đã xoá \(targets.count) ảnh")
+                showToast("Đã xoá \(targets.count) mục")
             }
         }
     }

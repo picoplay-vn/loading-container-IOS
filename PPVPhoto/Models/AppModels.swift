@@ -35,6 +35,15 @@ enum PhotoOrientation: String, Codable, Equatable {
     }
 }
 
+enum CaptureMode: String, Equatable {
+    case photo
+    case video
+
+    var toggled: CaptureMode {
+        self == .photo ? .video : .photo
+    }
+}
+
 enum AppMode: String, Codable, CaseIterable, Identifiable {
     case item
     case loading
@@ -74,7 +83,7 @@ enum FieldKey: String, Codable, CaseIterable, Identifiable {
     var photoLabel: String {
         switch self {
         case .item: return "Item"
-        case .containerNo: return "Container No"
+        case .containerNo: return "Cont No"
         case .sealNo: return "Seal No"
         case .project: return "Project"
         case .shipment: return "Shipment"
@@ -97,10 +106,10 @@ enum FieldKey: String, Codable, CaseIterable, Identifiable {
     /// Placeholder hiển thị trên UI (Tiếng Việt)
     var placeholder: String {
         switch self {
-        case .item: return "Hạng mục"
+        case .item: return "Item"
         case .containerNo: return "Container / Seal"
         case .sealNo: return "Seal no"
-        case .project: return "Tên dự án"
+        case .project: return "Project"
         case .shipment: return "Shipment"
         case .package: return "Package"
         }
@@ -234,6 +243,15 @@ struct AlbumPhoto: Identifiable, Equatable {
 
     var id: String { asset.localIdentifier }
     var creationDate: Date { asset.creationDate ?? Date.distantPast }
+    var isVideo: Bool { asset.mediaType == .video }
+    var duration: TimeInterval { asset.duration }
+
+    var formattedDuration: String {
+        let total = max(0, Int(round(duration)))
+        let minutes = total / 60
+        let seconds = total % 60
+        return String(format: "%d:%02d", minutes, seconds)
+    }
 
     static func == (lhs: AlbumPhoto, rhs: AlbumPhoto) -> Bool {
         lhs.id == rhs.id &&
@@ -242,10 +260,104 @@ struct AlbumPhoto: Identifiable, Equatable {
     }
 }
 
+enum GalleryFilterCategory: String, CaseIterable, Identifiable {
+    case all
+    case container
+    case item
+    case project
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: return "Tất cả"
+        case .container: return "Container"
+        case .item: return "Item"
+        case .project: return "Dự án"
+        }
+    }
+
+    var searchPlaceholder: String {
+        switch self {
+        case .all: return "Tìm container, item, dự án..."
+        case .container: return "Tìm theo Container / Seal..."
+        case .item: return "Tìm theo Item..."
+        case .project: return "Tìm theo Dự án..."
+        }
+    }
+}
+
+struct PhotoTagMetadata: Codable, Equatable {
+    var containerNo: String
+    var sealNo: String
+    var item: String
+    var project: String
+    var shipment: String
+    var package: String
+
+    init(
+        containerNo: String = "",
+        sealNo: String = "",
+        item: String = "",
+        project: String = "",
+        shipment: String = "",
+        package: String = ""
+    ) {
+        self.containerNo = containerNo.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.sealNo = sealNo.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.item = item.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.project = project.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.shipment = shipment.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.package = package.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    init(fields: OverlayFields) {
+        if fields.mode == .item {
+            self.init(
+                containerNo: "",
+                sealNo: "",
+                item: fields.item,
+                project: fields.project,
+                shipment: "",
+                package: ""
+            )
+        } else {
+            self.init(
+                containerNo: fields.containerNo,
+                sealNo: fields.sealNo,
+                item: "",
+                project: fields.project,
+                shipment: fields.shipment,
+                package: fields.package
+            )
+        }
+    }
+
+    var hasContainer: Bool { !containerNo.isEmpty || !sealNo.isEmpty }
+    var hasItem: Bool { !item.isEmpty }
+    var hasProject: Bool { !project.isEmpty }
+    var isEmpty: Bool {
+        containerNo.isEmpty && sealNo.isEmpty && item.isEmpty && project.isEmpty && shipment.isEmpty && package.isEmpty
+    }
+
+    var containerDisplay: String {
+        if !containerNo.isEmpty { return containerNo }
+        return sealNo
+    }
+}
+
 struct UploadBatchItem: Identifiable {
     let id: String
     let jpegData: Data
     let image: UIImage
+    let metadata: PhotoTagMetadata?
+
+    init(id: String, jpegData: Data, image: UIImage, metadata: PhotoTagMetadata? = nil) {
+        self.id = id
+        self.jpegData = jpegData
+        self.image = image
+        self.metadata = metadata
+    }
 }
 
 struct PendingPreview: Identifiable {
@@ -253,6 +365,14 @@ struct PendingPreview: Identifiable {
     let jpegData: Data
     let image: UIImage
     var savedToAlbum: Bool = false
+    let metadata: PhotoTagMetadata?
+
+    init(jpegData: Data, image: UIImage, savedToAlbum: Bool = false, metadata: PhotoTagMetadata? = nil) {
+        self.jpegData = jpegData
+        self.image = image
+        self.savedToAlbum = savedToAlbum
+        self.metadata = metadata
+    }
 }
 
 // MARK: - Color Helpers

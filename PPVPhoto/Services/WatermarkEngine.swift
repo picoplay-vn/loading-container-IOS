@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreGraphics
 import CoreImage
 import ImageIO
@@ -246,6 +247,96 @@ enum WatermarkEngine {
         }
     }
 
+    /// Đóng dấu chữ 2 cột + logo lên video đã quay bằng GPU CoreImage (giữ nguyên âm thanh & hướng video).
+    /// Trả về URL file `.mp4` đã đóng dấu, hoặc fallback `nil` nếu export gặp lỗi.
+    static func stampVideo(
+        inputURL: URL,
+        fields: OverlayFields,
+        timeString: String = currentTimeString()
+    ) async -> URL? {
+        let asset = AVURLAsset(url: inputURL)
+        guard let tracks = try? await asset.loadTracks(withMediaType: .video),
+              let videoTrack = tracks.first else {
+            return nil
+        }
+
+        let naturalSize = (try? await videoTrack.load(.naturalSize)) ?? .zero
+        let preferredTransform = (try? await videoTrack.load(.preferredTransform)) ?? .identity
+        let transformed = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
+        let renderSize = CGSize(width: abs(transformed.width), height: abs(transformed.height))
+        guard renderSize.width > 16, renderSize.height > 16 else { return nil }
+
+        guard let overlayUI = renderTransparentOverlay(
+            size: renderSize,
+            scale: 1.0,
+            fields: fields,
+            timeString: timeString
+        ), let overlayCI = CIImage(image: overlayUI) else {
+            return nil
+        }
+
+        let context = ciContext
+        let composition = AVMutableVideoComposition(asset: asset, applyingCIFiltersWithHandler: { request in
+            let source = request.sourceImage
+            let srcExtent = source.extent
+            let overlayExtent = overlayCI.extent
+
+            let positionedOverlay: CIImage
+            if abs(srcExtent.width - overlayExtent.width) > 1 || abs(srcExtent.height - overlayExtent.height) > 1 {
+                let sx = srcExtent.width / max(1, overlayExtent.width)
+                let sy = srcExtent.height / max(1, overlayExtent.height)
+                positionedOverlay = overlayCI
+                    .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                    .transformed(by: CGAffineTransform(translationX: srcExtent.origin.x, y: srcExtent.origin.y))
+            } else if srcExtent.origin != .zero {
+                positionedOverlay = overlayCI.transformed(
+                    by: CGAffineTransform(translationX: srcExtent.origin.x, y: srcExtent.origin.y)
+                )
+            } else {
+                positionedOverlay = overlayCI
+            }
+
+            let composited = positionedOverlay.composited(over: source).cropped(to: srcExtent)
+            request.finish(with: composited, context: context)
+        })
+
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ppv_vid_\(UUID().uuidString).mp4")
+        try? FileManager.default.removeItem(at: outputURL)
+
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) else {
+            return nil
+        }
+        exporter.outputURL = outputURL
+        exporter.outputFileType = .mp4
+        exporter.shouldOptimizeForNetworkUse = true
+        exporter.videoComposition = composition
+
+        await withCheckedContinuation { continuation in
+            exporter.exportAsynchronously {
+                continuation.resume()
+            }
+        }
+
+        if exporter.status == .completed, FileManager.default.fileExists(atPath: outputURL.path) {
+            return outputURL
+        }
+        try? FileManager.default.removeItem(at: outputURL)
+        return nil
+    }
+
+    /// Tạo nhanh ảnh thu nhỏ từ khung hình đầu tiên của video.
+    static func videoThumbnail(from url: URL, maxSide: CGFloat = 140) -> UIImage? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxSide, height: maxSide)
+        guard let cgImage = try? generator.copyCGImage(at: .zero, actualTime: nil) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
     // MARK: - Fast ImageIO Downsampling
 
     /// Giải mã ảnh + tự xoay đúng EXIF orientation ngay trong phần cứng ImageIO ở kích thước đủ dùng.
@@ -356,9 +447,9 @@ enum WatermarkEngine {
         let h = size.height
         let layout = fields.photoLayout
         let isLandscape = w > h
-        let scaleFactor: CGFloat = isLandscape ? 0.6 : 1.0
+        let scaleFactor: CGFloat = isLandscape ? 0.6 : 0.9
 
-        let fontSize = max(9.0, round(w * 0.026 * scaleFactor))
+        let fontSize = max(7.5, w * 0.026 * scaleFactor)
         let lineHeight = fontSize * 1.3
         let font = UIFont.systemFont(ofSize: fontSize, weight: .heavy)
         let measureAttrs: [NSAttributedString.Key: Any] = [.font: font]

@@ -101,6 +101,7 @@ struct PhotoEditorModalView: View {
     @State private var isSaving: Bool = false
 
     @State private var selectedTool: EditorTool = .freehand
+    @State private var preferredShapeTool: EditorTool = .rectangle
     @State private var selectedColorHex: UInt32 = 0xEF4444
     @State private var customColors: [UInt32] = PhotoEditorModalView.loadCustomColors()
     @State private var customPickerColor: Color = Color(hex: 0xA855F7)
@@ -120,6 +121,16 @@ struct PhotoEditorModalView: View {
     @State private var dragItemOrigin: CGPoint = .zero
     @State private var pinchStartRatio: CGFloat? = nil
 
+    // Canvas pinch-to-zoom & pan (xem phóng to ảnh bằng 2 ngón tay, kéo di chuyển khi đã zoom)
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var zoomStartScale: CGFloat? = nil
+    @State private var zoomOffset: CGSize = .zero
+    @State private var panStartOffset: CGSize = .zero
+    @State private var isPanningCanvas: Bool = false
+    @State private var isPanMode: Bool = false
+    @State private var isPinchingCanvas: Bool = false
+    @State private var pinchEndedAt: TimeInterval = 0
+
     // Smooth inline text editing directly over the canvas
     @State private var isInlineTextEditing: Bool = false
     @State private var editingTextId: UUID? = nil
@@ -128,6 +139,7 @@ struct PhotoEditorModalView: View {
     @FocusState private var textFieldFocused: Bool
 
     private let numberHaptic = UIImpactFeedbackGenerator(style: .light)
+    private let shapeToggleHaptic = UIImpactFeedbackGenerator(style: .medium)
 
     private var currentLineWidthRatio: CGFloat {
         Self.minLineRatio + sizeSliderValue * (Self.maxLineRatio - Self.minLineRatio)
@@ -174,6 +186,7 @@ struct PhotoEditorModalView: View {
             baseImage = await galleryStore.loadFullImage(for: photo.asset)
             isLoadingImage = false
             numberHaptic.prepare()
+            shapeToggleHaptic.prepare()
         }
         .onChange(of: customPickerColor) { newColor in
             handleCustomColorPicked(newColor)
@@ -307,10 +320,11 @@ struct PhotoEditorModalView: View {
                         .frame(width: frame.width, height: frame.height)
                         .allowsHitTesting(false)
 
-                        // Drawing / Number-tap / Text-tap gesture receiver
+                        // Drawing / Number-tap / Text-tap gesture receiver (local image coordinates)
                         Color.clear
                             .contentShape(Rectangle())
                             .frame(width: frame.width, height: frame.height)
+                            .allowsHitTesting(!isPanMode)
                             .gesture(drawingGesture(in: frame.size))
 
                         // Interactive Number Badges
@@ -319,7 +333,6 @@ struct PhotoEditorModalView: View {
                                 let isSelected = (selectedNumberId == id)
                                 let diameter = max(22, minSide * sizeRatio)
                                 let digitColor: Color = isLightColorHex(hex) ? Color(hex: 0x111111) : .white
-                                let ringColor: Color = isLightColorHex(hex) ? Color.black.opacity(0.45) : Color.white.opacity(0.92)
                                 let fontSize = diameter * (num >= 100 ? 0.40 : (num >= 10 ? 0.48 : 0.56))
 
                                 ZStack(alignment: .topTrailing) {
@@ -327,10 +340,6 @@ struct PhotoEditorModalView: View {
                                         Circle()
                                             .fill(Color(hex: hex))
                                             .frame(width: diameter, height: diameter)
-                                            .overlay(
-                                                Circle()
-                                                    .stroke(ringColor, lineWidth: max(1.5, diameter * 0.08))
-                                            )
                                             .shadow(color: .black.opacity(0.55), radius: max(2, diameter * 0.14), x: 0, y: max(1, diameter * 0.05))
 
                                         Text("\(num)")
@@ -365,7 +374,7 @@ struct PhotoEditorModalView: View {
                                     x: center.x * frame.width,
                                     y: center.y * frame.height
                                 )
-                                .allowsHitTesting(selectedTool == .number)
+                                .allowsHitTesting(selectedTool == .number && !isPanMode)
                                 .onTapGesture {
                                     if isSelected {
                                         selectedNumberId = nil
@@ -440,7 +449,7 @@ struct PhotoEditorModalView: View {
                                     x: center.x * frame.width,
                                     y: center.y * frame.height
                                 )
-                                .allowsHitTesting(selectedTool == .text)
+                                .allowsHitTesting(selectedTool == .text && !isPanMode)
                                 .onTapGesture {
                                     if isSelected {
                                         openInlineTextEditor(existingId: id, currentText: value, center: center, colorHex: hex, fontRatio: fontRatio)
@@ -472,9 +481,69 @@ struct PhotoEditorModalView: View {
                         }
                     }
                     .frame(width: frame.width, height: frame.height)
+                    .scaleEffect(zoomScale)
+                    .offset(zoomOffset)
+                    .frame(width: geo.size.width, height: geo.size.height)
                     .clipped()
-                    .simultaneousGesture(annotationPinchGesture)
-                    .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                    .overlay {
+                        if isPanMode {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .gesture(panCanvasGesture(in: frame.size))
+                                .onTapGesture(count: 2) {
+                                    resetZoom()
+                                }
+                        }
+                    }
+                    .simultaneousGesture(canvasAndAnnotationPinchGesture(frameSize: frame.size))
+                    .overlay(alignment: .top) {
+                        if zoomScale > 1.03 {
+                            HStack(spacing: 8) {
+                                Button {
+                                    isPanMode.toggle()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: isPanMode ? "hand.draw.fill" : "pencil.tip")
+                                            .font(.system(size: 11, weight: .bold))
+                                        Text(isPanMode ? "Kéo ảnh" : "Đang vẽ")
+                                            .font(.system(size: 11.5, weight: .bold))
+                                    }
+                                    .foregroundColor(isPanMode ? Color(hex: 0x38BDF8) : .white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.black.opacity(0.75))
+                                    .overlay(
+                                        Capsule().stroke(
+                                            isPanMode ? Color(hex: 0x38BDF8, opacity: 0.7) : Color.white.opacity(0.22),
+                                            lineWidth: 1
+                                        )
+                                    )
+                                    .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    resetZoom()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(String(format: "%.1f×", zoomScale))
+                                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                        Image(systemName: "arrow.counterclockwise")
+                                            .font(.system(size: 10, weight: .bold))
+                                    }
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.black.opacity(0.75))
+                                    .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 1))
+                                    .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.top, 8)
+                            .transition(.opacity)
+                        }
+                    }
                 } else {
                     Text("Không thể tải ảnh")
                         .font(.system(size: 14, weight: .medium))
@@ -487,10 +556,14 @@ struct PhotoEditorModalView: View {
         .padding(.horizontal, 10)
     }
 
-    /// Chụm/tách 2 ngón trên vùng ảnh để phóng to / thu nhỏ chữ hoặc số đang chọn.
-    private var annotationPinchGesture: some Gesture {
+    /// Chụm/tách 2 ngón: nếu đang chọn chữ/số thì phóng to/thu nhỏ chữ/số đó;
+    /// ngược lại phóng to/thu nhỏ toàn bộ ảnh (1x – 5x) và tự bật chế độ kéo ảnh bằng 1 ngón.
+    private func canvasAndAnnotationPinchGesture(frameSize: CGSize) -> some Gesture {
         MagnificationGesture()
             .onChanged { scale in
+                isPinchingCanvas = true
+                draftAnnotation = nil
+
                 if let numId = selectedNumberId,
                    let idx = annotations.firstIndex(where: { $0.id == numId }),
                    case .number(_, let num, let center, let hex, let currentRatio) = annotations[idx] {
@@ -502,25 +575,74 @@ struct PhotoEditorModalView: View {
                     return
                 }
 
-                guard let id = selectedTextId ?? (selectedTool == .text ? textAnnotations.last?.id : nil),
-                      let idx = annotations.firstIndex(where: { $0.id == id }),
-                      case .text(_, let value, let center, let hex, let currentRatio) = annotations[idx] else {
+                if let textId = selectedTextId,
+                   let idx = annotations.firstIndex(where: { $0.id == textId }),
+                   case .text(_, let value, let center, let hex, let currentRatio) = annotations[idx] {
+                    if pinchStartRatio == nil { pinchStartRatio = currentRatio }
+                    let base = pinchStartRatio ?? currentRatio
+                    let clamped = min(max(base * scale, Self.minFontRatio), Self.maxFontRatio)
+                    annotations[idx] = .text(id: textId, value: value, center: center, colorHex: hex, fontSizeRatio: clamped)
+                    sizeSliderValue = (clamped - Self.minFontRatio) / (Self.maxFontRatio - Self.minFontRatio)
                     return
                 }
-                if selectedTextId == nil {
-                    selectedTextId = id
+
+                if zoomStartScale == nil {
+                    zoomStartScale = zoomScale
                 }
-                if pinchStartRatio == nil {
-                    pinchStartRatio = currentRatio
+                let baseZoom = zoomStartScale ?? 1.0
+                let nextScale = min(max(baseZoom * scale, 1.0), 5.0)
+                zoomScale = nextScale
+                zoomOffset = clampedZoomOffset(zoomOffset, scale: nextScale, frameSize: frameSize)
+                if nextScale > 1.05 && !isPanMode {
+                    isPanMode = true
                 }
-                let base = pinchStartRatio ?? currentRatio
-                let clamped = min(max(base * scale, Self.minFontRatio), Self.maxFontRatio)
-                annotations[idx] = .text(id: id, value: value, center: center, colorHex: hex, fontSizeRatio: clamped)
-                sizeSliderValue = (clamped - Self.minFontRatio) / (Self.maxFontRatio - Self.minFontRatio)
             }
             .onEnded { _ in
                 pinchStartRatio = nil
+                zoomStartScale = nil
+                isPinchingCanvas = false
+                pinchEndedAt = ProcessInfo.processInfo.systemUptime
+
+                if zoomScale <= 1.04 {
+                    resetZoom()
+                }
             }
+    }
+
+    private func panCanvasGesture(in frameSize: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 1)
+            .onChanged { value in
+                guard !isPinchingCanvas else { return }
+                if !isPanningCanvas {
+                    isPanningCanvas = true
+                    panStartOffset = zoomOffset
+                }
+                let candidate = CGSize(
+                    width: panStartOffset.width + value.translation.width,
+                    height: panStartOffset.height + value.translation.height
+                )
+                zoomOffset = clampedZoomOffset(candidate, scale: zoomScale, frameSize: frameSize)
+            }
+            .onEnded { _ in
+                isPanningCanvas = false
+            }
+    }
+
+    private func resetZoom() {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            zoomScale = 1.0
+            zoomOffset = .zero
+            isPanMode = false
+        }
+    }
+
+    private func clampedZoomOffset(_ offset: CGSize, scale: CGFloat, frameSize: CGSize) -> CGSize {
+        let maxX = max(0, (frameSize.width * (scale - 1)) / 2)
+        let maxY = max(0, (frameSize.height * (scale - 1)) / 2)
+        return CGSize(
+            width: min(max(offset.width, -maxX), maxX),
+            height: min(max(offset.height, -maxY), maxY)
+        )
     }
 
     // MARK: - Bottom Toolbar
@@ -540,10 +662,6 @@ struct PhotoEditorModalView: View {
                         Circle()
                             .fill(Color(hex: selectedColorHex))
                             .frame(width: previewSize, height: previewSize)
-                            .overlay(
-                                Circle()
-                                    .stroke(isLightColorHex(selectedColorHex) ? Color.black.opacity(0.4) : Color.white.opacity(0.85), lineWidth: 1)
-                            )
                         Text("\(nextBadgeNumber)")
                             .font(.system(size: previewSize * 0.55, weight: .bold, design: .rounded))
                             .foregroundColor(isLightColorHex(selectedColorHex) ? Color(hex: 0x111111) : .white)
@@ -596,35 +714,31 @@ struct PhotoEditorModalView: View {
             // Row 2: Color swatches + Saved custom colors + Native ColorPicker
             colorPaletteBar
 
-            // Row 3: 5 Tool selector buttons
+            // Row 3: 4 Tool selector buttons (gộp chữ nhật & tròn thành 1 nút — giữ để chuyển)
             HStack(spacing: 6) {
-                ForEach(EditorTool.allCases) { tool in
-                    let active = selectedTool == tool
-                    Button {
-                        handleToolTap(tool)
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: tool.systemImage)
-                                .font(.system(size: 16.5, weight: active ? .bold : .medium))
-                            Text(tool.label)
-                                .font(.system(size: 10.5, weight: active ? .bold : .medium))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                        }
-                        .foregroundColor(active ? .white : .white.opacity(0.62))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .background(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(active ? Color.white.opacity(0.14) : Color.white.opacity(0.04))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(active ? Color.white.opacity(0.26) : Color.clear, lineWidth: 1)
-                        )
+                toolIconButton(for: .freehand)
+
+                // Nút hình học gộp: bấm chọn hình hiện tại, giữ để chuyển Chữ nhật <-> Hình tròn
+                let shapeActive = (selectedTool == .rectangle || selectedTool == .ellipse) && !isPanMode
+                Image(systemName: preferredShapeTool.systemImage)
+                    .font(.system(size: 21, weight: shapeActive ? .bold : .regular))
+                    .foregroundColor(shapeActive ? .white : .white.opacity(0.42))
+                    .scaleEffect(shapeActive ? 1.12 : 1.0)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 44)
+                    .contentShape(Rectangle())
+                    .animation(.spring(response: 0.22, dampingFraction: 0.72), value: preferredShapeTool)
+                    .onTapGesture {
+                        handleToolTap(preferredShapeTool)
                     }
-                    .buttonStyle(.plain)
-                }
+                    .onLongPressGesture(minimumDuration: 0.35) {
+                        toggleShapeTool()
+                    }
+                    .accessibilityLabel(preferredShapeTool.label)
+                    .accessibilityHint("Giữ để chuyển giữa hình chữ nhật và hình tròn")
+
+                toolIconButton(for: .number)
+                toolIconButton(for: .text)
             }
             .padding(.horizontal, 10)
         }
@@ -805,7 +919,33 @@ struct PhotoEditorModalView: View {
 
     // MARK: - Tool & Color Actions
 
+    private func toolIconButton(for tool: EditorTool) -> some View {
+        let active = (selectedTool == tool) && !isPanMode
+        return Button {
+            handleToolTap(tool)
+        } label: {
+            Image(systemName: tool.systemImage)
+                .font(.system(size: 21, weight: active ? .bold : .regular))
+                .foregroundColor(active ? .white : .white.opacity(0.42))
+                .scaleEffect(active ? 1.12 : 1.0)
+                .frame(maxWidth: .infinity)
+                .frame(height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(tool.label)
+    }
+
+    private func toggleShapeTool() {
+        preferredShapeTool = (preferredShapeTool == .rectangle) ? .ellipse : .rectangle
+        handleToolTap(preferredShapeTool)
+        shapeToggleHaptic.impactOccurred()
+        shapeToggleHaptic.prepare()
+    }
+
     private func handleToolTap(_ tool: EditorTool) {
+        isPanMode = false
+
         if tool == .text {
             let wasAlreadyText = (selectedTool == .text)
             selectedTool = .text
@@ -960,6 +1100,10 @@ struct PhotoEditorModalView: View {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
                 guard size.width > 1, size.height > 1 else { return }
+                guard !isPinchingCanvas, ProcessInfo.processInfo.systemUptime - pinchEndedAt > 0.18 else {
+                    draftAnnotation = nil
+                    return
+                }
                 let startNorm = normalize(value.startLocation, in: size)
                 let currNorm = normalize(value.location, in: size)
 
@@ -1013,6 +1157,10 @@ struct PhotoEditorModalView: View {
             }
             .onEnded { value in
                 guard size.width > 1, size.height > 1 else { return }
+                guard !isPinchingCanvas, ProcessInfo.processInfo.systemUptime - pinchEndedAt > 0.18 else {
+                    draftAnnotation = nil
+                    return
+                }
 
                 if selectedTool == .number {
                     let pt = normalize(value.location, in: size)
@@ -1096,11 +1244,10 @@ struct PhotoEditorModalView: View {
                 height: normRect.height * size.height
             )
             let lineWidth = max(1.5, minSide * lwRatio)
-            let corner = min(min(r.width, r.height) * 0.08, minSide * 0.018)
             ctx.stroke(
-                Path(roundedRect: r, cornerRadius: corner),
+                Path(r),
                 with: .color(Color(hex: hex)),
-                lineWidth: lineWidth
+                style: StrokeStyle(lineWidth: lineWidth, lineCap: .square, lineJoin: .miter)
             )
 
         case .freehand(_, let normPts, let hex, let lwRatio):
@@ -1374,11 +1521,12 @@ enum PhotoAnnotationRenderer {
                         width: normRect.width * outSize.width,
                         height: normRect.height * outSize.height
                     )
-                    let corner = min(min(r.width, r.height) * 0.08, minSide * 0.018)
-                    let bezier = UIBezierPath(roundedRect: r, cornerRadius: corner)
-                    bezier.lineWidth = max(2, minSide * lwRatio)
-                    UIColor(hex: hex).setStroke()
-                    bezier.stroke()
+                    cgCtx.saveGState()
+                    cgCtx.setStrokeColor(UIColor(hex: hex).cgColor)
+                    cgCtx.setLineWidth(max(2, minSide * lwRatio))
+                    cgCtx.setLineJoin(.miter)
+                    cgCtx.stroke(r)
+                    cgCtx.restoreGState()
 
                 case .freehand(_, let normPts, let hex, let lwRatio):
                     guard normPts.count >= 2 else { continue }
@@ -1410,15 +1558,6 @@ enum PhotoAnnotationRenderer {
                     cgCtx.restoreGState()
 
                     let isLight = isLightColorHex(hex)
-                    let ringColor = isLight
-                        ? UIColor.black.withAlphaComponent(0.45)
-                        : UIColor.white.withAlphaComponent(0.92)
-                    cgCtx.saveGState()
-                    cgCtx.setStrokeColor(ringColor.cgColor)
-                    cgCtx.setLineWidth(max(1.5, diameter * 0.08))
-                    cgCtx.strokeEllipse(in: circleRect)
-                    cgCtx.restoreGState()
-
                     let fontSize = diameter * (num >= 100 ? 0.40 : (num >= 10 ? 0.48 : 0.56))
                     let baseFont = UIFont.systemFont(ofSize: fontSize, weight: .bold)
                     let roundedFont: UIFont

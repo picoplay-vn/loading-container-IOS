@@ -35,11 +35,14 @@ final class CameraService: NSObject, ObservableObject {
     @Published private(set) var exposureBias: Float = 0.0
     @Published private(set) var colorTemperatureKelvin: Float? = nil
     @Published private(set) var usesSoftwareKelvin: Bool = false
+    @Published private(set) var isRecording: Bool = false
 
     private let sessionQueue = DispatchQueue(label: "vn.picoplay.ppvphoto.camera.session", qos: .userInteractive)
     private let photoOutput = AVCapturePhotoOutput()
+    private let movieOutput = AVCaptureMovieFileOutput()
 
     private var currentInput: AVCaptureDeviceInput?
+    private var audioInput: AVCaptureDeviceInput?
     private var currentDevice: AVCaptureDevice?
     private var isConfigured: Bool = false
     private var hasUltraWide: Bool = false
@@ -48,6 +51,7 @@ final class CameraService: NSObject, ObservableObject {
     /// Hỗ trợ chụp liên tiếp nhiều tấm cùng lúc: mỗi lệnh chụp có uniqueID riêng, không bao giờ huỷ/rớt ảnh trước.
     private var photoContinuations: [Int64: CheckedContinuation<Data?, Never>] = [:]
     private let continuationsLock = NSLock()
+    private var videoRecordingCompletion: ((URL?) -> Void)?
 
     override init() {
         super.init()
@@ -91,7 +95,12 @@ final class CameraService: NSObject, ObservableObject {
 
     func stop() {
         sessionQueue.async { [weak self] in
-            guard let self, self.session.isRunning else { return }
+            guard let self else { return }
+            if self.movieOutput.isRecording {
+                self.movieOutput.stopRecording()
+            }
+            self.setTorchLocked(false)
+            guard self.session.isRunning else { return }
             self.session.stopRunning()
         }
     }
@@ -151,6 +160,10 @@ final class CameraService: NSObject, ObservableObject {
             photoOutput.isHighResolutionCaptureEnabled = true
             // Ưu tiên tốc độ phản hồi chụp nhanh liên tiếp mà vẫn giữ độ nét cao
             photoOutput.maxPhotoQualityPrioritization = .balanced
+        }
+
+        if session.canAddOutput(movieOutput) {
+            session.addOutput(movieOutput)
         }
 
         session.commitConfiguration()
@@ -418,6 +431,104 @@ final class CameraService: NSObject, ObservableObject {
         guard let data = await capturePhotoData() else { return nil }
         return UIImage(data: data)
     }
+
+    // MARK: - Video Recording (AVCaptureMovieFileOutput + Audio + Torch)
+
+    /// Chỉ xin quyền micro và gắn audio input khi người dùng chuyển sang chế độ quay video để không làm chậm lúc mở app.
+    func prepareAudioForVideo() {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            attachAudioInputIfNeeded()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                if granted {
+                    self?.attachAudioInputIfNeeded()
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    private func attachAudioInputIfNeeded() {
+        sessionQueue.async { [weak self] in
+            guard let self, self.isConfigured, self.audioInput == nil else { return }
+            guard let mic = AVCaptureDevice.default(for: .audio),
+                  let input = try? AVCaptureDeviceInput(device: mic) else {
+                return
+            }
+            self.session.beginConfiguration()
+            if self.session.canAddInput(input) {
+                self.session.addInput(input)
+                self.audioInput = input
+            }
+            self.session.commitConfiguration()
+        }
+    }
+
+    func updateTorchIfRecording() {
+        let enabled = isFlashEnabled
+        sessionQueue.async { [weak self] in
+            guard let self, self.movieOutput.isRecording else { return }
+            self.setTorchLocked(enabled)
+        }
+    }
+
+    private func setTorchLocked(_ enabled: Bool) {
+        guard let device = currentDevice, device.hasTorch else { return }
+        do {
+            try device.lockForConfiguration()
+            if enabled && device.isTorchModeSupported(.on) {
+                device.torchMode = .on
+            } else if device.isTorchModeSupported(.off) {
+                device.torchMode = .off
+            }
+            device.unlockForConfiguration()
+        } catch {
+            // Ignore transient torch lock error
+        }
+    }
+
+    func startVideoRecording(onFinished: @escaping (URL?) -> Void) {
+        let useTorch = isFlashEnabled
+        prepareAudioForVideo()
+
+        sessionQueue.async { [weak self] in
+            guard let self, self.session.isRunning, !self.movieOutput.isRecording else {
+                DispatchQueue.main.async { onFinished(nil) }
+                return
+            }
+
+            if let connection = self.movieOutput.connection(with: .video) {
+                if connection.isVideoOrientationSupported {
+                    connection.videoOrientation = self.videoOrientation
+                }
+                if connection.isVideoStabilizationSupported {
+                    connection.preferredVideoStabilizationMode = .auto
+                }
+            }
+
+            if useTorch {
+                self.setTorchLocked(true)
+            }
+
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ppv_raw_\(UUID().uuidString).mov")
+            try? FileManager.default.removeItem(at: tempURL)
+
+            self.continuationsLock.lock()
+            self.videoRecordingCompletion = onFinished
+            self.continuationsLock.unlock()
+            self.movieOutput.startRecording(to: tempURL, recordingDelegate: self)
+        }
+    }
+
+    func stopVideoRecording() {
+        sessionQueue.async { [weak self] in
+            guard let self, self.movieOutput.isRecording else { return }
+            self.movieOutput.stopRecording()
+        }
+    }
 }
 
 extension CameraService: AVCapturePhotoCaptureDelegate {
@@ -436,5 +547,45 @@ extension CameraService: AVCapturePhotoCaptureDelegate {
             return
         }
         cont?.resume(returning: data)
+    }
+}
+
+extension CameraService: AVCaptureFileOutputRecordingDelegate {
+    func fileOutput(
+        _ output: AVCaptureFileOutput,
+        didStartRecordingTo fileURL: URL,
+        from connections: [AVCaptureConnection]
+    ) {
+        DispatchQueue.main.async {
+            self.isRecording = true
+        }
+    }
+
+    func fileOutput(
+        _ output: AVCaptureFileOutput,
+        didFinishRecordingTo outputFileURL: URL,
+        from connections: [AVCaptureConnection],
+        error: Error?
+    ) {
+        sessionQueue.async { [weak self] in
+            self?.setTorchLocked(false)
+        }
+
+        let finishedOK: Bool
+        if let nsErr = error as NSError? {
+            finishedOK = (nsErr.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool) ?? false
+        } else {
+            finishedOK = true
+        }
+
+        continuationsLock.lock()
+        let completion = videoRecordingCompletion
+        videoRecordingCompletion = nil
+        continuationsLock.unlock()
+
+        DispatchQueue.main.async {
+            self.isRecording = false
+            completion?(finishedOK ? outputFileURL : nil)
+        }
     }
 }

@@ -18,11 +18,10 @@ struct PreviewModalView: View {
                         .font(.system(size: 16, weight: .bold))
                         .foregroundColor(.white)
 
-                    Image(uiImage: preview.image)
-                        .resizable()
-                        .scaledToFit()
+                    ZoomableImageView(image: preview.image)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: UIScreen.main.bounds.height * 0.56)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .frame(maxHeight: UIScreen.main.bounds.height * 0.62)
                 }
                 .padding(14)
                 .background(
